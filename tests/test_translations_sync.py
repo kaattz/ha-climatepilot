@@ -257,15 +257,15 @@ def test_curve_fields_are_real_weathercurve_fields() -> None:
     from custom_components.climatepilot.models import WeatherCurve
 
     model_fields = set(WeatherCurve().to_dict())
-    assert set(of.CURVE_FIELD_KEYS) <= model_fields
-    assert tuple(sorted(model_fields - {"night_offset"})) == of.CURVE_FIELD_KEYS or set(
-        of.CURVE_FIELD_KEYS
-    ) == model_fields - {"night_offset"}
+    assert set(of.CURVE_FIELD_KEYS) == model_fields
 
 
 def test_curve_labels_exist_in_every_translation() -> None:
     for path in (STRINGS, EN, ZH):
         tree = load(path)
+        labels = keys_at(tree, "options", "step", of.STEP_HEAT_SOURCE, "data")
+        assert const.CONF_WEATHER_FEEDBACK_ENABLED in labels
+        assert const.CONF_WEATHER_FEEDBACK_MAX_TRIM in labels
         for step in (cf.STEP_WEATHER_CURVE, of.STEP_HEAT_SOURCE):
             fields = keys_at(
                 tree, "config" if step != of.STEP_HEAT_SOURCE else "options", "step", step, "data"
@@ -353,6 +353,7 @@ _KNOWN_ERROR_KEYS = {
     "zone_is_boiler",
     "zone_not_found",
     "invalid_curve",
+    "invalid_feedback",
     "invalid_schedule",
     "invalid_range",
     "invalid_delta_t_range",

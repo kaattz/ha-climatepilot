@@ -16,8 +16,10 @@ Everything the engines decide is derived from the design document
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
+from collections import deque
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -64,11 +66,17 @@ from .const import (
     CONF_VERIFY_MIN_FLOW,
     CONF_VERIFY_SUPPLY_TEMP,
     CONF_WEATHER_CURVE,
+    CONF_WEATHER_FEEDBACK_ENABLED,
+    CONF_WEATHER_FEEDBACK_MAX_TRIM,
     CONF_WEATHER_MODE,
+    CONF_ZONE_OVERRIDE_MINUTES,
+    CONF_ZONE_OVERRIDE_POLICY,
     CONF_ZONES,
     CONTROL_MODE_COORDINATE,
     CONTROL_MODE_OBSERVE,
     DECISION_DEGRADED,
+    DECISION_NONE,
+    DECISION_REQUEST_HEAT,
     DECISION_REVOKE_HEAT,
     DEFAULT_CONDENSING_RETURN_C,
     DEFAULT_DEGREE_DAY_BASE_C,
@@ -83,12 +91,16 @@ from .const import (
     DEFAULT_SHORT_CYCLE_SECONDS,
     DEFAULT_STARTUP_GRACE,
     DEFAULT_TARGET_STEP,
+    DEFAULT_WEATHER_FEEDBACK_ENABLED,
+    DEFAULT_WEATHER_FEEDBACK_MAX_TRIM,
     DEFAULT_WEATHER_STALE_AFTER,
     DOMAIN,
     FEEDBACK_UNAVAILABLE,
+    FEEDBACK_VALID,
     FSM_DEGRADED,
     FSM_STATES,
     HVAC_ACTION_HEATING,
+    HVAC_MODE_HEAT,
     HVAC_MODE_OFF,
     OVERRIDE_NEXT_SCHEDULE,
     QUALITY_UNKNOWN,
@@ -106,6 +118,7 @@ from .const import (
 from .delta_t_diagnostics import DeltaTDiagnostics, DeltaTReport
 from .diagnostics_engine import BurnerStats
 from .energy_monitor import EnergyMonitor
+from .explain import explain_heat_source, explain_supply, explain_zone
 from .heat_source import (
     BoilerCapabilities,
     HeatSourceConfig,
@@ -168,16 +181,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # --- engines -----------------------------------------------------
         self.arbiter = TemperatureArbiter()
         self.zone_coordinator = ZoneCoordinator(self.arbiter)
-        self.weather = WeatherCompensator(
-            WeatherCurve.from_dict(options.get(CONF_WEATHER_CURVE)),
-            stale_after=float(options.get(CONF_OUTDOOR_STALE_MINUTES, DEFAULT_WEATHER_STALE_AFTER)),
-            mode=(
-                WEATHER_MODE_APPLY
-                if options.get(CONF_WEATHER_MODE) == WEATHER_MODE_APPLY
-                and self._semantics_verified(options)
-                else WEATHER_MODE_SUGGEST
-            ),
-        )
+        self.weather = self._build_weather(options)
         self.burner = BurnerStats(
             short_cycle_seconds=float(
                 options.get(CONF_SHORT_CYCLE_SECONDS, DEFAULT_SHORT_CYCLE_SECONDS)
@@ -254,8 +258,15 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.zone_modes_fixed: dict[str, dict[str, float]] = {}
         self.heat_decision: HeatSourceDecision | None = None
         self.compensation: CompensationResult | None = None
+        self.weather_night = False
         self.aux_state = AuxLoadState()
         self.diagnostics_snapshot: dict[str, Any] = {}
+        self.timeline: deque[dict[str, Any]] = deque(maxlen=30)
+        self._previous_control_mode = self.control_mode
+        self._previous_burning: bool | None = None
+        self._supply_status: str | None = None
+        self._start_failure: str | None = None
+        self._previous_overrides: dict[str, float] = {}
 
         #: V0.2 diagnostics, refreshed every evaluation cycle.
         self.combinations: CombinationReport = self.combinations_tracker.report(dt_util.now())
@@ -275,6 +286,8 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._zone_slot_keys: dict[str, tuple[Any, ...] | None] = {}
         self._started_at: datetime = dt_util.now()
         self._unsubscribers: list[CALLBACK_TYPE] = []
+        self.cycle_lock = asyncio.Lock()
+        self._unloaded = False
         self._listeners_active = False
         self._next_wakeup_unsub: CALLBACK_TYPE | None = None
         self._zone_retry_deadlines: list[datetime] = []
@@ -321,6 +334,23 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
         )
 
+    def _build_weather(self, options: dict[str, Any]) -> WeatherCompensator:
+        apply = self._semantics_verified(options) and options.get(CONF_WEATHER_MODE) in (
+            None,
+            WEATHER_MODE_APPLY,
+        )
+        return WeatherCompensator(
+            WeatherCurve.from_dict(options.get(CONF_WEATHER_CURVE)),
+            stale_after=float(options.get(CONF_OUTDOOR_STALE_MINUTES, DEFAULT_WEATHER_STALE_AFTER)),
+            mode=WEATHER_MODE_APPLY if apply else WEATHER_MODE_SUGGEST,
+            feedback_enabled=bool(
+                options.get(CONF_WEATHER_FEEDBACK_ENABLED, DEFAULT_WEATHER_FEEDBACK_ENABLED)
+            ),
+            feedback_max_trim=float(
+                options.get(CONF_WEATHER_FEEDBACK_MAX_TRIM, DEFAULT_WEATHER_FEEDBACK_MAX_TRIM)
+            ),
+        )
+
     def _build_capabilities(self, options: dict[str, Any]) -> BoilerCapabilities | None:
         if not self.boiler_entity:
             return None
@@ -345,6 +375,8 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             zone_id = str(raw.get("zone_id") or raw["entity_id"].split(".", 1)[-1])
             snapshot = self.adapter.snapshot(str(raw["entity_id"]))
             zone = self.adapter.to_zone_state({**raw, "zone_id": zone_id}, snapshot)
+            zone.override_policy = raw.get(CONF_ZONE_OVERRIDE_POLICY) or OVERRIDE_NEXT_SCHEDULE
+            zone.override_minutes = raw.get(CONF_ZONE_OVERRIDE_MINUTES)
             self.zones[zone_id] = zone
             self.zone_schedules[zone_id] = Schedule.from_dict(raw.get("schedule"))
             self.zone_modes_fixed[zone_id] = {
@@ -397,6 +429,106 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     @property
     def unknown_zone_count(self) -> int:
         return sum(1 for z in self.zones.values() if z.feedback_quality == FEEDBACK_UNAVAILABLE)
+
+    @property
+    def heat_summary(self) -> str:
+        return self._heat_summary_at(self._now())
+
+    def _heat_summary_at(self, now: datetime) -> str:
+        if self._start_failure:
+            return self._start_failure
+        if self._revoke_failures and self.state_machine.heat_requested:
+            return "撤销采暖请求失败 · 尚未确认停止"
+        active = [z.name or z.zone_id for z in self.zones.values() if self._zone_demands_heat(z)]
+        unknown = [
+            z.name or z.zone_id
+            for z in self.zones.values()
+            if z.feedback_quality == FEEDBACK_UNAVAILABLE
+        ]
+        remaining = self._startup_grace - (now - self._started_at).total_seconds()
+        return explain_heat_source(
+            self.heat_decision,
+            control_mode=self.control_mode,
+            active_zone_names=active,
+            unknown_zone_names=unknown,
+            grace_remaining=max(0.0, remaining),
+        )
+
+    @property
+    def supply_summary(self) -> str:
+        caps = self.state_machine.capabilities
+        status = self._supply_status
+        if self.control_mode == CONTROL_MODE_COORDINATE and not status:
+            if not self._grace_elapsed:
+                status = "启动宽限期未写入"
+            elif self.degraded:
+                status = "降级运行未写入"
+        return explain_supply(
+            self.compensation,
+            weather_mode=self.weather.mode,
+            control_mode=self.control_mode,
+            boiler_supply=self.supply_temperature_reading(),
+            boiler_min_temp=caps.min_temp if caps else None,
+            execution_status=status,
+        )
+
+    def zone_summary(self, zone_id: str) -> str:
+        zone = self.zones[zone_id]
+        return explain_zone(
+            zone, self.zone_decisions.get(zone_id), demanding=self._zone_demands_heat(zone)
+        )
+
+    def _record_event(
+        self, now: datetime, category: str, summary: str, details: dict[str, Any] | None = None
+    ) -> None:
+        event = {"at": now.isoformat(), "category": category, "summary": summary, **(details or {})}
+        self.timeline.append(event)
+        if (bus := getattr(self.hass, "bus", None)) is not None:
+            bus.async_fire(f"{DOMAIN}_decision", dict(event))
+
+    def _record_control_mode(self, now: datetime) -> None:
+        if self.control_mode != self._previous_control_mode:
+            labels = {"coordinate": "协调", "observe": "观察", "paused": "暂停"}
+            self._record_event(
+                now,
+                "control_mode",
+                f"切换到{labels.get(self.control_mode, self.control_mode)}模式",
+                {"old_mode": self._previous_control_mode, "new_mode": self.control_mode},
+            )
+            self._previous_control_mode = self.control_mode
+
+    def _record_overrides(self, now: datetime, *, resumed: bool = False) -> None:
+        current = {}
+        for zid, zone in self.zones.items():
+            override = zone.manual_override
+            value = override.value if override else None
+            if value is not None:
+                current[zid] = value
+            if value == self._previous_overrides.get(zid):
+                continue
+            change = (
+                f"手动设为 {value:.1f}℃"
+                if value is not None
+                else ("已恢复自动" if resumed else "手动覆盖到期")
+            )
+            self._record_event(
+                now,
+                "manual_override",
+                f"{zone.name or zid} · {change}",
+                {"zone_id": zid, "target": value},
+            )
+        self._previous_overrides = current
+
+    def _note_supply_write(self, now: datetime, previous: float | None, target: float) -> None:
+        self.weather.note_applied(target, now)
+        if previous != target:
+            old = f"{previous:.1f}℃" if previous is not None else "未知"
+            self._record_event(
+                now,
+                "supply",
+                f"下发供水温度 {old} → {target:.1f}℃",
+                {"old_supply": previous, "new_supply": target},
+            )
 
     def setpoint_source(self, zone_id: str) -> str | None:
         decision = self.zone_decisions.get(zone_id)
@@ -471,11 +603,13 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.hass, self._handle_audit, timedelta(seconds=self._audit_interval)
             )
         )
+        self._unloaded = False
         self._listeners_active = True
         self._schedule_next_wakeup(self._now())
 
     @callback
     def async_shutdown_listeners(self) -> None:
+        self._unloaded = True
         self._listeners_active = False
         self._cancel_next_wakeup()
         while self._unsubscribers:
@@ -576,9 +710,9 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if override_left > 0.0:
                     delays.append(override_left + WAKEUP_MARGIN)
 
-            needs_schedule_tick = (
-                zone.mode == ZONE_MODE_AUTO and override is None
-            ) or (override is not None and override.policy == OVERRIDE_NEXT_SCHEDULE)
+            needs_schedule_tick = (zone.mode == ZONE_MODE_AUTO and override is None) or (
+                override is not None and override.policy == OVERRIDE_NEXT_SCHEDULE
+            )
             if needs_schedule_tick:
                 nxt = self.zone_schedule(zone_id).next_transition(now)
                 if nxt is not None:
@@ -603,14 +737,19 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         delay = self._next_wakeup_delay(now)
         if delay is None:
             return
-        self._next_wakeup_unsub = async_call_later(
-            self.hass, delay, self._handle_scheduled_wakeup
-        )
+        self._next_wakeup_unsub = async_call_later(self.hass, delay, self._handle_scheduled_wakeup)
 
     # ------------------------------------------------------------------
     # Main cycle
     # ------------------------------------------------------------------
     async def _async_update_data(self) -> dict[str, Any]:
+        """Keep an in-flight heat command and a panel reload mutually exclusive."""
+        async with self.cycle_lock:
+            if self._unloaded:
+                return self.data or {}
+            return await self._async_run_cycle()
+
+    async def _async_run_cycle(self) -> dict[str, Any]:
         """Run one full evaluation cycle."""
         if not self._loaded:
             await self._async_restore_state()
@@ -618,11 +757,23 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         now = self._now()
         try:
+            self._record_control_mode(now)
             await self._async_sync_zones(now)
             self._async_arbitrate_zones(now)
+            self._record_overrides(now)
             await self._async_apply_zone_writes(now)
+            self._update_comfort(now)
             await self._async_evaluate_weather(now)
+            previous_state = self.heat_state
             await self._async_evaluate_heat_source(now)
+            if previous_state != self.heat_state:
+                self._record_event(
+                    now,
+                    "heat_state",
+                    self._heat_summary_at(now),
+                    {"old_state": previous_state, "new_state": self.heat_state},
+                )
+
             self._async_update_diagnostics(now)
         except Exception as err:
             _LOGGER.exception("ClimatePilot evaluation cycle failed")
@@ -823,10 +974,26 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     f"retrying at {retry_at}" if retry_at else "retry budget exhausted",
                 )
 
+    def _comfort_counts(self) -> tuple[int, int]:
+        underheating = sum(
+            1 for verdict in self.comfort.values() if verdict.verdict == COMFORT_UNDERHEATING
+        )
+        overheating = sum(
+            1 for verdict in self.comfort.values() if verdict.verdict == COMFORT_OVERHEATING
+        )
+
+        return underheating, overheating
+
     async def _async_evaluate_weather(self, now: datetime) -> None:
-        reading = self._outdoor_reading(now)
-        result = self.weather.evaluate(reading, now, night=self._is_night(now))
-        self.compensation = result
+        underheating, overheating = self._comfort_counts()
+        self.weather_night = self._is_night(now)
+        self.compensation = self.weather.evaluate(
+            self._outdoor_reading(now),
+            now,
+            night=self.weather_night,
+            underheating_zones=underheating,
+            overheating_zones=overheating,
+        )
 
     def _outdoor_reading(self, now: datetime) -> WeatherReading:
         if not self.outdoor_entity:
@@ -884,16 +1051,30 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             boiler_available=boiler_available,
             zones_faulted=self.unknown_zone_count > 0,
         )
-        # Only feed a supply target into the FSM when the weather compensator
-        # explicitly authorises a write (``WEATHER_MODE_APPLY``, fresh outdoor
-        # reading, past hysteresis and minimum interval). ``suggest`` mode
-        # always sets ``should_apply=False`` and must never touch boiler water
-        # temperature.
-        supply = (
-            self.compensation.suggested
-            if self.compensation is not None and self.compensation.should_apply
-            else None
-        )
+        # A new request must not inherit a higher setpoint left on the boiler.
+        # Only the interval/hysteresis gates can be bypassed, never freshness
+        # or permission. The FSM still decides whether heating may start.
+        compensation = self.compensation
+        supply = None
+        self._supply_status = None
+        previous_failure = self._start_failure
+        self._start_failure = None
+        if (
+            self.weather.mode == WEATHER_MODE_APPLY
+            and compensation is not None
+            and compensation.quality == FEEDBACK_VALID
+            and compensation.suggested is not None
+            and (
+                compensation.should_apply
+                or boiler_mode != HVAC_MODE_HEAT
+                or not self.state_machine.heat_requested
+            )
+        ):
+            supply = compensation.suggested
+        # The FSM optimistically records ownership when it requests heat.
+        # If either startup call fails, restore the pre-request timers and
+        # ownership so we never claim to have started heating.
+        before_start = self.state_machine.snapshot() if boiler_mode != HVAC_MODE_HEAT else None
         decision = self.state_machine.evaluate(data, supply=supply)
         self.heat_decision = decision
 
@@ -915,6 +1096,9 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return
             ok = await self.adapter.async_set_hvac_mode(caps.entity_id, HVAC_MODE_OFF)
             if ok:
+                self._record_event(
+                    now, "heat_command", "已下发撤销采暖请求", {"mode": HVAC_MODE_OFF}
+                )
                 self._revoke_failures = 0
                 self._revoke_retry_at = None
                 _LOGGER.info(
@@ -960,22 +1144,50 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 caps.entity_id, decision.target_supply
             )
             if ok:
-                self.weather.note_applied(decision.target_supply, now)
+                self._note_supply_write(now, snapshot.temperature, decision.target_supply)
+                self._supply_status = f"已下发 {decision.target_supply:.1f}℃"
                 _LOGGER.debug(
                     "Supply temperature set to %.1f (%s)",
                     decision.target_supply,
                     ",".join(decision.reason_codes),
                 )
+            else:
+                self._supply_status = "供水温度下发失败"
+                if decision.decision == DECISION_REQUEST_HEAT:
+                    self._start_failure = "水温校准失败 · 本轮未启动采暖"
 
-        if decision.target_mode is not None and decision.target_mode != boiler_mode:
+        if (
+            decision.target_mode is not None
+            and decision.target_mode != boiler_mode
+            and not self._start_failure
+        ):
             ok = await self.adapter.async_set_hvac_mode(caps.entity_id, decision.target_mode)
             if ok:
+                self._record_event(
+                    now, "heat_command", "已下发采暖请求", {"mode": decision.target_mode}
+                )
                 _LOGGER.info(
                     "Heat source %s -> %s (%s)",
                     caps.entity_id,
                     decision.target_mode,
                     ",".join(decision.reason_codes),
                 )
+            else:
+                self._start_failure = "采暖请求下发失败"
+
+        if self._start_failure and before_start is not None:
+            self.state_machine.restore(before_start)
+            self.heat_decision = HeatSourceDecision(
+                state=self.heat_state,
+                decision=DECISION_NONE,
+                target_mode=None,
+                target_supply=None,
+                wait_seconds=None,
+                reason_codes=("heat_start_failed",),
+            )
+            if self._start_failure != previous_failure:
+                self._record_event(now, "heat_start_failed", self._start_failure)
+                _LOGGER.warning("Heating start failed: %s", self._start_failure)
 
     def _supply_is_new(self, target: float) -> bool:
         snapshot = self.adapter.snapshot(self.state_machine.capabilities.entity_id)  # type: ignore[union-attr]
@@ -988,20 +1200,8 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     # ------------------------------------------------------------------
     # V0.2 diagnostics
     # ------------------------------------------------------------------
-    def _async_update_v02_diagnostics(self, now: datetime) -> None:
-        """Refresh the zone-combination and comfort diagnostics.
-
-        Both engines are observation-only: they never influence arbitration or
-        what gets written to a device. Their output exists to answer "why is the
-        system behaving like this" (design doc 8, 10.3).
-        """
-        # --- zone combinations -------------------------------------------
-        demanding = sorted(
-            zone_id for zone_id, zone in self.zones.items() if self._zone_demands_heat(zone)
-        )
-        self.combinations_tracker.note_demand(demanding, now)
-        self.combinations = self.combinations_tracker.report(now)
-
+    def _update_comfort(self, now: datetime) -> None:
+        """Assess the current room targets before taking a feedback step."""
         # --- per-zone comfort --------------------------------------------
         for zone_id, zone in self.zones.items():
             if zone.feedback_quality == FEEDBACK_UNAVAILABLE:
@@ -1026,6 +1226,15 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         self.comfort = self.comfort_analyser.verdicts(now)
 
+    def _async_update_v02_diagnostics(self, now: datetime) -> None:
+        """Refresh the read-only combinations, probe and energy reports."""
+        # --- zone combinations -------------------------------------------
+        demanding = sorted(
+            zone_id for zone_id, zone in self.zones.items() if self._zone_demands_heat(zone)
+        )
+        self.combinations_tracker.note_demand(demanding, now)
+        self.combinations = self.combinations_tracker.report(now)
+
         self._async_update_v03_diagnostics(now)
         # V0.5 metering rides the same audit tick. No separate timer: 15 minutes
         # is ample resolution for an integral over days, and one fewer scheduled
@@ -1033,9 +1242,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self.energy_enabled:
             self.note_energy(now)
 
-    def _async_update_v03_diagnostics(
-        self, now: datetime, *, burning: bool | None = None
-    ) -> None:
+    def _async_update_v03_diagnostics(self, now: datetime, *, burning: bool | None = None) -> None:
         """Refresh the external pipe-probe diagnostics.
 
         Strictly observation-only, by design: the V0.3 delivery standard is that
@@ -1061,13 +1268,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         supply_value = self.probes.supply.value if self.probes.supply.usable else None
         return_value = self.probes.return_.value if self.probes.return_.usable else None
 
-        underheating = sum(
-            1 for verdict in self.comfort.values() if verdict.verdict == COMFORT_UNDERHEATING
-        )
-        overheating = sum(
-            1 for verdict in self.comfort.values() if verdict.verdict == COMFORT_OVERHEATING
-        )
-
+        underheating, overheating = self._comfort_counts()
         self.delta_t_engine.note(
             supply=supply_value,
             return_=return_value,
@@ -1246,6 +1447,19 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         burner_snapshot = self.burner.snapshot(now)
         # Publish the fresh burner block before V0.3 probes run so ignition /
         # flame-off transitions are visible on the *same* cycle, never one cycle late.
+        burning = burner_snapshot["burning"]
+        if burner_snapshot["state_known"]:
+            if self._previous_burning is not None and self._previous_burning != burning:
+                kind = burner_snapshot["kind" if burning else "last_duration_kind"]
+                label = {"heating": "采暖", "dhw": "生活热水"}.get(kind, "未分类")
+                duration = None if burning else burner_snapshot["last_duration"]
+                summary = f"{label}点火" if burning else f"{label}熄火"
+                if duration is not None:
+                    summary += f" · 燃烧 {duration:.0f} 秒"
+                self._record_event(
+                    now, "burner", summary, {"burning": burning, "kind": kind, "duration": duration}
+                )
+            self._previous_burning = burning
         self.diagnostics_snapshot["burner"] = burner_snapshot
         return burner_snapshot
 
@@ -1299,7 +1513,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         stored_zones = data.get("zones") or {}
         for zone_id, payload in stored_zones.items():
             zone = self.zones.get(zone_id)
-            if zone is None:
+            if zone is None or payload.get("entity_id", zone.entity_id) != zone.entity_id:
                 continue
             override = payload.get("manual_override")
             if override:
@@ -1310,6 +1524,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # restart recomputes the remaining time instead of extending it.
                 if restored.is_active(self._now()):
                     zone.manual_override = restored
+                    self._previous_overrides[zone_id] = restored.value
             confirmed = payload.get("last_confirmed_write")
             if confirmed:
                 from .models import ConfirmedWrite
@@ -1342,6 +1557,14 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._save_debouncer is not None:
             self._save_debouncer.async_schedule_call()
 
+    async def async_flush_for_reload(self) -> bool:
+        """Never hand off a stale heat request when unload cancels a delayed save."""
+        await self._async_save_state()
+        # Periodic saves intentionally log storage failures without raising.
+        # A configuration reload must not restore an earlier request instead.
+        saved = await self.store.async_load()
+        return saved.get("heat_source") == self.state_machine.snapshot()
+
     async def _async_save_state(self) -> None:
         await self.store.async_save(self._state_payload())
 
@@ -1367,6 +1590,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     # ------------------------------------------------------------------
     async def async_set_control_mode(self, mode: str) -> None:
         self.control_mode = mode
+        self._record_control_mode(self._now())
         self.hass.config_entries.async_update_entry(
             self.entry, options={**self.entry.options, CONF_CONTROL_MODE: mode}
         )
@@ -1381,6 +1605,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         for zone in targets:
             self.arbiter.resume_auto(zone, now)
+        self._record_overrides(now, resumed=True)
         await self.async_request_refresh()
         await self._async_save_state()
 
@@ -1389,7 +1614,9 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if zone is None:
             return
         if mode != "manual":
-            self.arbiter.resume_auto(zone, self._now())
+            now = self._now()
+            self.arbiter.resume_auto(zone, now)
+            self._record_overrides(now, resumed=True)
         zone.mode = mode
         await self.async_request_refresh()
 
@@ -1428,7 +1655,9 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.supply_probe_entity = options.get(CONF_SUPPLY_PROBE_ENTITY)
         self.gas_meter_entity = options.get(CONF_GAS_METER_ENTITY) or None
         self.control_mode = options.get(CONF_CONTROL_MODE, self.control_mode)
-        self.weather.curve = WeatherCurve.from_dict(options.get(CONF_WEATHER_CURVE))
+        previous_weather = self.weather.snapshot()
+        self.weather = self._build_weather(options)
+        self.weather.restore(previous_weather)
 
         previous_energy = self.energy_monitor.snapshot_persist()
         outdoor_stale_seconds = (
@@ -1478,6 +1707,44 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.zone_modes_fixed.setdefault(zone_id, {})[mode] = value
         await self.async_request_refresh()
 
+    async def async_set_system_target_temperature(
+        self, temperature: float, *, source_entity: str | None = None
+    ) -> None:
+        """Use the room arbitration path, respecting every existing manual hold."""
+        if not self.writes_enabled:
+            _LOGGER.warning(
+                "System target refused: mode=%s, grace_elapsed=%s",
+                self.control_mode,
+                self._grace_elapsed,
+            )
+            return
+        now = self._now()
+        targets = {}
+        for zone in self.zones.values():
+            if zone.manual_override is not None:
+                continue
+            clamped = max(zone.min_temp, min(temperature, zone.max_temp))
+            self.arbiter.note_external_change(
+                zone,
+                clamped,
+                now,
+                policy=zone.override_policy,
+                source_entity=source_entity,
+                duration=timedelta(minutes=zone.override_minutes)
+                if zone.override_minutes
+                else None,
+            )
+            targets[zone.zone_id] = clamped
+        if targets:
+            self._record_overrides(now)
+            self._record_event(
+                now,
+                "system_target",
+                f"全屋目标 {temperature:.1f}℃ · 已应用到 {len(targets)} 个房间",
+                {"targets": targets},
+            )
+        await self.async_request_refresh()
+
     async def async_set_supply_temperature(self, temperature: float) -> None:
         """Explicit supply-temperature request from the number entity/service."""
         caps = self.state_machine.capabilities
@@ -1499,8 +1766,11 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             target = max(caps.min_temp, target)
         if caps.max_temp is not None:
             target = min(caps.max_temp, target)
+        previous = self.supply_temperature_reading()
         if await self.adapter.async_set_supply_temperature(caps.entity_id, target):
-            self.weather.note_applied(target, self._now())
+            self._note_supply_write(self._now(), previous, target)
+            self._supply_status = f"手动下发 {target:.1f}℃"
+            self.async_update_listeners()
 
     async def async_reassess(self) -> None:
         await self.async_request_refresh()

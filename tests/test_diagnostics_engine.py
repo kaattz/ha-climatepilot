@@ -391,6 +391,19 @@ def test_dhw_runtime_is_reported_separately() -> None:
     assert snap["runtime_24h"] == pytest.approx(1000.0)
 
 
+def test_average_duration_counts_only_completed_heating_cycles() -> None:
+    stats = BurnerStats()
+    end = burn(stats, T0, 45, kind_state="dhw")
+    assert stats.snapshot(end)["average_heating_burn_seconds"] is None
+    burn(stats, T0 + timedelta(hours=1), 180)
+    burn(stats, T0 + timedelta(hours=2), 721)
+    stats.note_state("heating", T0 + timedelta(hours=3))
+    snap = stats.snapshot(T0 + timedelta(hours=3, minutes=2))
+    assert snap["heating_runtime_24h"] == 901
+    assert snap["average_heating_burn_seconds"] == 450.5
+    assert sum(snap["histogram_heating"].values()) == 2
+
+
 # ---------------------------------------------------------------------------
 # SAFETY: a feed loss must not fabricate a flame-off
 # ---------------------------------------------------------------------------

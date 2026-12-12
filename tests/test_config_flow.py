@@ -29,6 +29,7 @@ from custom_components.climatepilot import config_flow as cf
 from custom_components.climatepilot.const import (
     CONF_BOILER_ENTITY,
     CONF_CONTROL_MODE,
+    CONF_CURVE_NIGHT_OFFSET,
     CONF_OUTDOOR_STALE_MINUTES,
     CONF_OUTDOOR_TEMP_ENTITY,
     CONF_SYSTEM_NAME,
@@ -36,6 +37,9 @@ from custom_components.climatepilot.const import (
     CONF_VERIFY_MIN_FLOW,
     CONF_VERIFY_SUPPLY_TEMP,
     CONF_WEATHER_CURVE,
+    CONF_WEATHER_FEEDBACK_ENABLED,
+    CONF_WEATHER_FEEDBACK_MAX_TRIM,
+    CONF_WEATHER_MODE,
     CONF_ZONE_ACTION_ENTITY,
     CONF_ZONE_AUX_LOAD,
     CONF_ZONE_COLD_ADJUSTMENT,
@@ -52,8 +56,11 @@ from custom_components.climatepilot.const import (
     CONF_ZONE_STEP,
     CONF_ZONE_TOLERANCE,
     CONF_ZONES,
+    CONTROL_MODE_COORDINATE,
     CONTROL_MODE_OBSERVE,
     DOMAIN,
+    WEATHER_MODE_APPLY,
+    WEATHER_MODE_SUGGEST,
     ZONE_MODE_AUTO,
 )
 from custom_components.climatepilot.models import Schedule
@@ -476,7 +483,24 @@ def test_curve_defaults_match_the_model() -> None:
         CONF_CURVE_SUPPLY_ECO: 40.0,
         CONF_CURVE_SUPPLY_MIN: 35.0,
         CONF_CURVE_SUPPLY_MAX: 55.0,
+        CONF_CURVE_NIGHT_OFFSET: 0.0,
     }
+
+
+@pytest.mark.parametrize("offset", [-10.0, -1.5, 0.0])
+def test_wizard_saves_night_offset(offset: float) -> None:
+    flow = make_flow(build_hass())
+    result = run(submit(flow, cf.STEP_WEATHER_CURVE, {CONF_CURVE_NIGHT_OFFSET: offset}))
+    assert result["step_id"] == cf.STEP_ZONES
+    assert flow._config[CONF_WEATHER_CURVE][CONF_CURVE_NIGHT_OFFSET] == offset
+
+
+@pytest.mark.parametrize("offset", [-10.5, 0.5])
+def test_wizard_rejects_out_of_range_night_offset(offset: float) -> None:
+    flow = make_flow(build_hass())
+    with pytest.raises(vol.Invalid):
+        run(submit(flow, cf.STEP_WEATHER_CURVE, {CONF_CURVE_NIGHT_OFFSET: offset}))
+    assert CONF_WEATHER_CURVE not in flow._config
 
 
 @pytest.mark.parametrize(
@@ -619,6 +643,9 @@ def test_full_wizard_creates_a_complete_entry() -> None:
     assert options[CONF_BOILER_ENTITY] == BOILER
     assert options[CONF_OUTDOOR_TEMP_ENTITY] == OUTDOOR
     assert options[CONF_CONTROL_MODE] == CONTROL_MODE_OBSERVE
+    assert options[CONF_WEATHER_MODE] == WEATHER_MODE_SUGGEST
+    assert options[CONF_WEATHER_FEEDBACK_ENABLED] is True
+    assert options[CONF_WEATHER_FEEDBACK_MAX_TRIM] == 3.0
     assert options[CONF_VERIFY_HEATING_ONLY] is False
     assert options[CONF_VERIFY_SUPPLY_TEMP] is False
     assert options[CONF_VERIFY_MIN_FLOW] is False
@@ -626,6 +653,25 @@ def test_full_wizard_creates_a_complete_entry() -> None:
         LIVING,
         BEDROOM,
     ]
+
+
+@pytest.mark.parametrize("missing", [None, *cf.VERIFY_KEYS])
+def test_weather_defaults_follow_all_three_attestations(missing: str | None) -> None:
+    flow = make_flow(build_hass())
+    run(submit(flow, cf.STEP_USER, {CONF_SYSTEM_NAME: "Home"}))
+    run(submit(flow, cf.STEP_BOILER, {CONF_BOILER_ENTITY: BOILER}))
+    run(submit(flow, cf.STEP_VERIFY, {key: key != missing for key in cf.VERIFY_KEYS}))
+    run(submit(flow, cf.STEP_OUTDOOR, {CONF_OUTDOOR_TEMP_ENTITY: OUTDOOR}))
+    run(submit(flow, cf.STEP_WEATHER_CURVE, {CONF_CURVE_NIGHT_OFFSET: -1.5}))
+    run(submit(flow, cf.STEP_ZONES, {CONF_ZONES: [LIVING]}))
+    result = run(submit(flow, cf.STEP_CONTROL_MODE, {CONF_CONTROL_MODE: CONTROL_MODE_COORDINATE}))
+    options = result["options"]
+    assert options[CONF_WEATHER_MODE] == (
+        WEATHER_MODE_APPLY if missing is None else WEATHER_MODE_SUGGEST
+    )
+    assert options[CONF_WEATHER_FEEDBACK_ENABLED] is True
+    assert options[CONF_WEATHER_FEEDBACK_MAX_TRIM] == 3.0
+    assert options[CONF_WEATHER_CURVE][CONF_CURVE_NIGHT_OFFSET] == -1.5
 
 
 def test_zone_block_matches_the_coordinator_contract() -> None:

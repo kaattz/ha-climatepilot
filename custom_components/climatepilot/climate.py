@@ -131,6 +131,8 @@ class ClimatePilotSystemThermostat(ClimatePilotEntity, ClimateEntity):
         compensation = coordinator.compensation
         decision = coordinator.heat_decision
         attributes: dict[str, Any] = {
+            "summary": coordinator.heat_summary,
+            "supply_summary": coordinator.supply_summary,
             "control_mode": coordinator.control_mode,
             "heat_source_state": coordinator.heat_state,
             "active_zones": coordinator.active_zone_count,
@@ -165,13 +167,9 @@ class ClimatePilotSystemThermostat(ClimatePilotEntity, ClimateEntity):
         temperature = kwargs.get(ATTR_TEMPERATURE)
         if temperature is None:
             return
-        for zone in self.coordinator.zones.values():
-            if zone.manual_override is not None:
-                # A system-wide command must not silently steal a room the user
-                # has explicitly taken over.
-                continue
-            zone.base_setpoint = float(temperature)
-        await self.coordinator.async_request_refresh()
+        await self.coordinator.async_set_system_target_temperature(
+            float(temperature), source_entity=self.entity_id
+        )
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         if hvac_mode == HVACMode.OFF:

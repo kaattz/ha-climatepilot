@@ -29,12 +29,17 @@ from datetime import datetime
 from typing import Any
 
 from .const import (
+    DEFAULT_WEATHER_FEEDBACK_COOLDOWN_MINUTES,
+    DEFAULT_WEATHER_FEEDBACK_MAX_TRIM,
+    DEFAULT_WEATHER_FEEDBACK_STEP,
     DEFAULT_WEATHER_HYSTERESIS,
     DEFAULT_WEATHER_MIN_INTERVAL,
     DEFAULT_WEATHER_STALE_AFTER,
     FEEDBACK_STALE,
     FEEDBACK_UNAVAILABLE,
     FEEDBACK_VALID,
+    REASON_FEEDBACK_CONFLICT,
+    REASON_FEEDBACK_TRIM,
     REASON_RANGE_CLAMP,
     REASON_THROTTLED,
     REASON_TOLERANCE,
@@ -63,6 +68,8 @@ class CompensationResult:
     quality: str
     reason_codes: tuple[str, ...]
     should_apply: bool
+    base_suggested: float | None = None
+    feedback_trim: float = 0.0
 
 
 class WeatherCompensator:
@@ -76,12 +83,22 @@ class WeatherCompensator:
         hysteresis: float = DEFAULT_WEATHER_HYSTERESIS,
         min_interval: float = DEFAULT_WEATHER_MIN_INTERVAL,
         mode: str = WEATHER_MODE_SUGGEST,
+        feedback_enabled: bool = False,
+        feedback_max_trim: float = DEFAULT_WEATHER_FEEDBACK_MAX_TRIM,
+        feedback_cooldown: float = DEFAULT_WEATHER_FEEDBACK_COOLDOWN_MINUTES,
+        feedback_step: float = DEFAULT_WEATHER_FEEDBACK_STEP,
     ) -> None:
         self._curve = curve
         self._stale_after = float(stale_after)
         self._hysteresis = float(hysteresis)
         self._min_interval = float(min_interval)
         self._mode = mode
+        self._feedback_enabled = feedback_enabled
+        self._feedback_max_trim = max(0.0, feedback_max_trim)
+        self._feedback_cooldown = feedback_cooldown
+        self._feedback_step = feedback_step
+        self._feedback_trim = 0.0
+        self._last_trim_at: datetime | None = None
         self._last_applied: float | None = None
         self._last_applied_at: datetime | None = None
         self._last_suggested: float | None = None
@@ -89,18 +106,45 @@ class WeatherCompensator:
     # ------------------------------------------------------------------
     # Evaluation
     # ------------------------------------------------------------------
+    @property
+    def mode(self) -> str:
+        return self._mode
+
+    @property
+    def curve(self) -> WeatherCurve:
+        return self._curve
+
+    @curve.setter
+    def curve(self, value: WeatherCurve) -> None:
+        self._curve = value
+        self._feedback_trim = 0.0
+        self._last_trim_at = None
+
+    @property
+    def feedback_enabled(self) -> bool:
+        return self._feedback_enabled
+
+    @property
+    def feedback_trim(self) -> float:
+        return self._feedback_trim
+
+    def _trim_limit(self, value: float) -> float:
+        return max(-self._feedback_max_trim, min(self._feedback_max_trim, value))
+
     def evaluate(
         self,
         reading: WeatherReading,
         now: datetime,
         *,
         night: bool = False,
+        underheating_zones: int = 0,
+        overheating_zones: int = 0,
     ) -> CompensationResult:
         """Return the compensated supply setpoint for ``reading``.
 
         ``suggested`` keeps the last confirmed value while the reading is
         unusable, so callers can keep the boiler on its last safe target.
-        ``should_apply`` is the only signal that may lead to a write.
+        ``should_apply`` authorises steady-state adjustments.
         """
         quality, outdoor = self._resolve(reading, now)
         if quality != FEEDBACK_VALID or outdoor is None:
@@ -113,13 +157,32 @@ class WeatherCompensator:
                 quality=quality,
                 reason_codes=(REASON_WEATHER_STALE,),
                 should_apply=False,
+                feedback_trim=self._feedback_trim,
             )
 
-        suggested = self._curve.supply_for(outdoor, night=night)
-        self._last_suggested = suggested
-
+        base = self._curve.supply_for(outdoor, night=night)
         reasons: list[str] = []
-        if abs(self._raw_supply(outdoor, night) - suggested) > 1e-9:
+        if self._feedback_enabled:
+            under = max(0, int(underheating_zones))
+            over = max(0, int(overheating_zones))
+            if under and over:
+                reasons.append(REASON_FEEDBACK_CONFLICT)
+            elif (under or over) and (
+                self._last_trim_at is None
+                or (now - self._last_trim_at).total_seconds() >= self._feedback_cooldown * 60
+            ):
+                delta = self._feedback_step if under else -self._feedback_step
+                self._feedback_trim = self._trim_limit(self._feedback_trim + delta)
+                self._last_trim_at = now
+        else:
+            self._feedback_trim = 0.0
+
+        raw = self._raw_supply(outdoor, night) + self._feedback_trim
+        suggested = max(self._curve.supply_min, min(self._curve.supply_max, raw))
+        self._last_suggested = suggested
+        if abs(self._feedback_trim) > 1e-9:
+            reasons.append(REASON_FEEDBACK_TRIM)
+        if abs(raw - suggested) > 1e-9:
             reasons.append(REASON_RANGE_CLAMP)
 
         should_apply = False
@@ -144,6 +207,8 @@ class WeatherCompensator:
             quality=FEEDBACK_VALID,
             reason_codes=tuple(reasons),
             should_apply=should_apply,
+            base_suggested=base,
+            feedback_trim=self._feedback_trim,
         )
 
     def note_applied(self, value: float, now: datetime) -> None:
@@ -165,15 +230,25 @@ class WeatherCompensator:
             "last_applied": self._last_applied,
             "last_applied_at": _dump_dt(self._last_applied_at),
             "last_suggested": self._last_suggested,
+            "feedback_trim": self._feedback_trim,
+            "last_trim_at": _dump_dt(self._last_trim_at),
+            "curve_signature": self._curve.to_dict(),
         }
 
     def restore(self, data: dict[str, Any]) -> None:
         """Restore a snapshot; malformed input falls back to a clean state."""
+        self._feedback_trim = 0.0
+        self._last_trim_at = None
         if not data:
             return
         self._last_applied = _opt_float(data.get("last_applied"))
         self._last_applied_at = _opt_dt(data.get("last_applied_at"))
         self._last_suggested = _opt_float(data.get("last_suggested"))
+        if self._feedback_enabled and (
+            "curve_signature" not in data or data["curve_signature"] == self._curve.to_dict()
+        ):
+            self._feedback_trim = self._trim_limit(_opt_float(data.get("feedback_trim")) or 0.0)
+            self._last_trim_at = _opt_dt(data.get("last_trim_at"))
 
     # ------------------------------------------------------------------
     # Internals

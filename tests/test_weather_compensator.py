@@ -374,3 +374,53 @@ def test_result_is_a_frozen_dataclass() -> None:
     assert isinstance(result, CompensationResult)
     with pytest.raises((AttributeError, TypeError, dataclasses.FrozenInstanceError)):
         result.suggested = 1.0  # type: ignore[misc]
+
+
+@pytest.mark.parametrize(("under", "over", "step"), [(1, 0, 1), (0, 2, -1)])
+def test_room_feedback_steps_and_cools_down(under, over, step):
+    engine = compensator(feedback_enabled=True, feedback_max_trim=1.5)
+
+    def evaluate(minutes, cold=under, hot=over):
+        now = T0 + timedelta(minutes=minutes)
+        return engine.evaluate(reading(0, now), now, underheating_zones=cold, overheating_zones=hot)
+
+    first = evaluate(0)
+    assert first.base_suggested == 45 and first.suggested == 45 + step
+    assert wc.REASON_FEEDBACK_TRIM in first.reason_codes
+    assert evaluate(59).feedback_trim == step
+    conflict = evaluate(60, 1, 1)
+    assert conflict.feedback_trim == step
+    assert wc.REASON_FEEDBACK_CONFLICT in conflict.reason_codes
+    assert evaluate(61, 0, 0).feedback_trim == step
+    assert evaluate(62).feedback_trim == step * 1.5
+    assert evaluate(122).feedback_trim == step * 1.5
+
+
+@pytest.mark.parametrize(("temp", "limit"), [(-60, 55), (60, 35)])
+def test_trim_before_curve_limits(temp, limit):
+    engine = compensator(feedback_enabled=True)
+    result = engine.evaluate(
+        reading(temp), T0, underheating_zones=int(temp > 0), overheating_zones=int(temp < 0)
+    )
+    assert result.suggested == limit
+    assert REASON_RANGE_CLAMP in result.reason_codes
+
+
+def test_room_feedback_persistence_resets_and_stale():
+    engine = compensator(feedback_enabled=True)
+    engine.evaluate(reading(0), T0, overheating_zones=1)
+    stale = engine.evaluate(reading(0), T0 + timedelta(hours=2), underheating_zones=1)
+    assert stale.feedback_trim == -1 and stale.base_suggested is None
+    saved = engine.snapshot()
+    restored = compensator(feedback_enabled=True)
+    restored.restore(saved)
+    assert restored.evaluate(reading(0), T0, underheating_zones=1).feedback_trim == -1
+    restored.curve = dataclasses.replace(CURVE, night_offset=-1)
+    assert restored.feedback_trim == 0 and restored.snapshot()["last_trim_at"] is None
+    restored.restore(saved)
+    assert restored.feedback_trim == 0
+    disabled = compensator()
+    disabled.restore(saved)
+    assert disabled.feedback_trim == 0
+    restored.restore({"feedback_trim": 12})
+    assert restored.feedback_trim == 3

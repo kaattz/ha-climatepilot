@@ -171,6 +171,7 @@ async def async_get_config_entry_diagnostics(
 
     # --- burner / short-cycle diagnostics ---------------------------------
     payload["diagnostics"] = coordinator.diagnostics_snapshot
+    payload["timeline"] = list(coordinator.timeline)
 
     # --- schedule definitions (so a report shows the configured intent) ----
     payload["schedules"] = {

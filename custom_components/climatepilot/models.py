@@ -401,6 +401,10 @@ class ZoneState:
     min_temp: float = 16.0
     max_temp: float = 26.0
 
+    # Runtime options, independent of any currently active manual override.
+    override_policy: str = "next_schedule"
+    override_minutes: int | None = None
+
     def refresh_limits(self) -> None:
         """Recompute the effective P0 window.
 

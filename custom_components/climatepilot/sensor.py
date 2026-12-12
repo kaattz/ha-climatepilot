@@ -28,6 +28,8 @@ substituted value whenever a probe is absent or untrustworthy.
 
 from __future__ import annotations
 
+from dataclasses import replace
+from itertools import islice
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.sensor import (
@@ -91,6 +93,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
     from .coordinator import ClimatePilotCoordinator
+    from .models import WeatherCurve
 
 #: Order mirrors the ``state`` translations in ``strings.json``.
 SETPOINT_SOURCES: list[str] = [
@@ -197,6 +200,9 @@ class HeatingStateSensor(ClimatePilotEntity, SensorEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         snapshot = self.coordinator.diagnostics_snapshot or {}
         attributes: dict[str, Any] = {
+            "summary": self.coordinator.heat_summary,
+            "supply_summary": self.coordinator.supply_summary,
+            "recent_events": list(islice(reversed(self.coordinator.timeline), 15)),
             "active_zones": snapshot.get("active_zones"),
             "unknown_zones": snapshot.get("unknown_zones"),
             "control_mode": snapshot.get("control_mode"),
@@ -239,9 +245,34 @@ class ActiveZonesSensor(ClimatePilotEntity, SensorEntity):
         }
 
 
+def _weather_curve(
+    curve: WeatherCurve, night: bool, trim: float, outdoor: float | None
+) -> dict[str, Any]:
+    """Publish the exact clipped line using only its anchors and bends."""
+    # Move both anchors by the same trim before applying the curve limits.
+    adjusted = replace(
+        curve, supply_design=curve.supply_design + trim, supply_eco=curve.supply_eco + trim
+    )
+    anchors = {curve.outdoor_design, curve.outdoor_stop}
+    if outdoor is not None:
+        anchors.add(outdoor)
+    low, high = min(-20.0, *anchors), max(30.0, *anchors)
+    anchors.update((low, high))
+    slope = adjusted.slope()
+    if slope:
+        design = adjusted.supply_design + (adjusted.night_offset if night else 0.0)
+        for limit in (curve.supply_min, curve.supply_max):
+            bend = curve.outdoor_design + (limit - design) / slope
+            if low < bend < high:
+                anchors.add(bend)
+    points = [[x, adjusted.supply_for(x, night=night)] for x in sorted(anchors)]
+    return {**curve.to_dict(), "night": night, "points": points}
+
+
 class SuggestedSupplyTempSensor(_SystemDiagnosticSensor):
     """Weather-compensation result (design doc 7)."""
 
+    _unrecorded_attributes = frozenset({"weather_curve"})
     _attr_device_class = SensorDeviceClass.TEMPERATURE
     _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
     _attr_state_class = SensorStateClass.MEASUREMENT
@@ -260,15 +291,31 @@ class SuggestedSupplyTempSensor(_SystemDiagnosticSensor):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         compensation = self.coordinator.compensation
+        weather = self.coordinator.weather
+        trim = compensation.feedback_trim if compensation else weather.feedback_trim
+        attributes = {
+            "summary": self.coordinator.supply_summary,
+            "base_suggested": compensation.base_suggested if compensation else None,
+            "feedback_trim": trim,
+            "feedback_enabled": weather.feedback_enabled,
+            "night_offset": weather.curve.night_offset,
+            "weather_curve": _weather_curve(
+                weather.curve,
+                self.coordinator.weather_night,
+                trim,
+                compensation.outdoor if compensation else None,
+            ),
+            "evaluated": compensation is not None,
+        }
         if compensation is None:
-            return {"evaluated": False}
+            return attributes
         return {
-            "evaluated": True,
+            **attributes,
             "outdoor": compensation.outdoor,
             "quality": compensation.quality,
             "should_apply": compensation.should_apply,
             "reason_codes": list(compensation.reason_codes),
-            "last_applied": self.coordinator.weather.last_applied,
+            "last_applied": weather.last_applied,
         }
 
 
@@ -377,6 +424,7 @@ class LastBurnDurationSensor(_SystemDiagnosticSensor):
             "kind": burner.get("kind"),
             "includes_dhw": burner.get("includes_dhw"),
             "burning": burner.get("burning"),
+            "quality": burner.get("quality"),
             "current_duration": burner.get("current_duration"),
             "runtime_24h": burner.get("runtime_24h"),
             "short_cycles_24h": burner.get("short_cycles_24h"),
@@ -536,8 +584,15 @@ class CyclingQualitySensor(_SystemDiagnosticSensor):
     def extra_state_attributes(self) -> dict[str, Any]:
         """Expose the reasoning and the per-grade counts it was based on."""
         burner = _burner_snapshot(self.coordinator)
+        runtime = burner.get("heating_runtime_24h")
         return {
             "reason": self.coordinator.cycling_quality_reason,
+            "histogram_heating": burner.get("histogram_heating"),
+            "heating_runtime_24h": runtime,
+            "heating_runtime_minutes_24h": (
+                round(runtime / 60.0, 1) if isinstance(runtime, (int, float)) else None
+            ),
+            "average_heating_burn_seconds": burner.get("average_heating_burn_seconds"),
             "grade_heating_24h": burner.get("grade_heating_24h"),
             # DHW burns are graded too, but they are explicitly excluded from
             # ``cycling_quality`` - a shower must not make the heating look bad.
@@ -884,6 +939,7 @@ class EffectiveSetpointSensor(ClimatePilotZoneEntity, SensorEntity):
         """Explain the value (design doc 10.3)."""
         decision = self.coordinator.zone_decisions.get(self._zone_id)
         attributes: dict[str, Any] = {
+            "summary": self.coordinator.zone_summary(self._zone_id),
             "actual_setpoint": self.zone.actual_setpoint,
             "feedback_quality": self.zone.feedback_quality,
         }

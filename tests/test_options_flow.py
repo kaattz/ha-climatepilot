@@ -36,6 +36,7 @@ from custom_components.climatepilot import options_flow as of
 from custom_components.climatepilot.const import (
     CONF_BOILER_ENTITY,
     CONF_CONTROL_MODE,
+    CONF_CURVE_NIGHT_OFFSET,
     CONF_OUTDOOR_STALE_MINUTES,
     CONF_OUTDOOR_TEMP_ENTITY,
     CONF_PERIODIC_AUDIT,
@@ -46,6 +47,8 @@ from custom_components.climatepilot.const import (
     CONF_VERIFY_MIN_FLOW,
     CONF_VERIFY_SUPPLY_TEMP,
     CONF_WEATHER_CURVE,
+    CONF_WEATHER_FEEDBACK_ENABLED,
+    CONF_WEATHER_FEEDBACK_MAX_TRIM,
     CONF_WEATHER_MODE,
     CONF_ZONE_ACTION_ENTITY,
     CONF_ZONE_AUX_LOAD,
@@ -656,11 +659,72 @@ def test_heat_source_form_carries_the_stored_values() -> None:
     assert defaults[CONF_OUTDOOR_TEMP_ENTITY] == OUTDOOR
     assert defaults[CONF_OUTDOOR_STALE_MINUTES] == DEFAULT_WEATHER_STALE_AFTER
     assert defaults[CONF_WEATHER_MODE] == WEATHER_MODE_SUGGEST
+    assert defaults[CONF_WEATHER_FEEDBACK_ENABLED] is True
+    assert defaults[CONF_WEATHER_FEEDBACK_MAX_TRIM] == 3.0
+    assert defaults[CONF_CURVE_NIGHT_OFFSET] == 0.0
     assert defaults[CONF_CURVE_OUTDOOR_DESIGN] == 0.0
     assert defaults[CONF_CURVE_SUPPLY_MAX] == 55.0
     assert defaults[CONF_VERIFY_HEATING_ONLY] is False
     assert defaults[CONF_VERIFY_SUPPLY_TEMP] is False
     assert defaults[CONF_VERIFY_MIN_FLOW] is False
+
+
+@pytest.mark.parametrize(
+    ("explicit", "expected"),
+    [(None, WEATHER_MODE_APPLY), (WEATHER_MODE_SUGGEST, WEATHER_MODE_SUGGEST)],
+)
+def test_heat_source_respects_explicit_mode_after_verification(explicit, expected) -> None:
+    options = dict.fromkeys(of.VERIFY_KEYS, True)
+    if explicit is not None:
+        options[CONF_WEATHER_MODE] = explicit
+    flow = make_options_flow(entry_with(**options), build_hass())
+    defaults = run(render(flow, of.STEP_HEAT_SOURCE))["data_schema"]({})
+    assert defaults[CONF_WEATHER_MODE] == expected
+
+
+@pytest.mark.parametrize("trim", [1.0, 2.5, 6.0])
+def test_heat_source_round_trips_room_feedback_and_night_offset(trim: float) -> None:
+    flow = make_options_flow(entry_with(), build_hass())
+    payload = {
+        CONF_CURVE_NIGHT_OFFSET: -1.5,
+        CONF_WEATHER_FEEDBACK_ENABLED: False,
+        CONF_WEATHER_FEEDBACK_MAX_TRIM: trim,
+    }
+    data = expect_saved(run(submit(flow, of.STEP_HEAT_SOURCE, payload)))
+    assert data[CONF_WEATHER_CURVE][CONF_CURVE_NIGHT_OFFSET] == -1.5
+    assert data[CONF_WEATHER_FEEDBACK_ENABLED] is False
+    assert data[CONF_WEATHER_FEEDBACK_MAX_TRIM] == trim
+    restored = make_options_flow(entry_with(**data), build_hass())
+    defaults = run(render(restored, of.STEP_HEAT_SOURCE))["data_schema"]({})
+    assert {key: defaults[key] for key in payload} == payload
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        (CONF_WEATHER_FEEDBACK_ENABLED, "false"),
+        (CONF_WEATHER_FEEDBACK_MAX_TRIM, 0.5),
+        (CONF_WEATHER_FEEDBACK_MAX_TRIM, 6.5),
+        (CONF_CURVE_NIGHT_OFFSET, 1.0),
+    ],
+)
+def test_feedback_selectors_reject_invalid_input(key, value) -> None:
+    flow = make_options_flow(entry_with(), build_hass())
+    with pytest.raises(vol.Invalid):
+        run(submit(flow, of.STEP_HEAT_SOURCE, {key: value}))
+
+
+@pytest.mark.parametrize("trim", [1.25, float("nan")])
+def test_heat_source_rejects_invalid_trim_in_range_check(trim: float) -> None:
+    flow = make_options_flow(entry_with(), build_hass())
+    result = run(submit(flow, of.STEP_HEAT_SOURCE, {CONF_WEATHER_FEEDBACK_MAX_TRIM: trim}))
+    assert result["errors"] == {CONF_WEATHER_FEEDBACK_MAX_TRIM: "invalid_feedback"}
+    assert CONF_WEATHER_FEEDBACK_MAX_TRIM not in flow.config
+
+
+@pytest.mark.parametrize("offset", [-10.5, 0.5, -1.25, float("nan"), "bad"])
+def test_curve_rejects_invalid_night_offset(offset) -> None:
+    assert of.validate_curve({**CURVE, CONF_CURVE_NIGHT_OFFSET: offset}) == "invalid_curve"
 
 
 def test_heat_source_saves_the_attestations_and_the_curve() -> None:

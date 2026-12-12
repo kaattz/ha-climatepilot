@@ -785,6 +785,29 @@ async def test_unload_marks_entities_unavailable_and_removes_services(hass):
         assert not hass.services.has_service(DOMAIN, service), service
 
 
+async def test_sidebar_registration_survives_entry_reload_and_unloads(hass):
+    """Use the shipped module and HA's panel registry without running a web server."""
+    from types import SimpleNamespace
+
+    from homeassistant.components import frontend
+
+    hass.config.components.add("frontend")
+    route = AsyncMock()
+    hass.http = SimpleNamespace(async_register_static_paths=route)
+    entry = await setup_entry(hass)
+    assert entry.state is ConfigEntryState.LOADED
+    panels = hass.data[frontend.DATA_PANELS]
+    assert "climate-pilot" in panels
+    (asset,) = route.await_args.args[0]
+    assert Path(asset.path).name == "climatepilot-panel.js"
+    assert Path(asset.path).is_file()
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    assert "climate-pilot" in panels
+    route.assert_awaited_once()
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert "climate-pilot" not in panels
+
+
 async def test_reload_does_not_duplicate_entities(hass):
     """A reload must reuse the same registry entries, not pile up new ones."""
     entry = await setup_entry(hass)
@@ -950,3 +973,78 @@ async def test_diagnostics_export_works_on_a_loaded_entry(hass):
     import json
 
     json.dumps(payload)
+
+
+async def test_dashboard_markdown_renders_missing_and_live_values(hass):
+    """Render the shipped cards through HA, including gaps and zero measurements."""
+    import yaml
+    from homeassistant.helpers.template import Template
+
+    view = yaml.safe_load((ROOT / "dashboards/climatepilot.yaml").read_text(encoding="utf-8"))[
+        "views"
+    ][0]
+    cards = [card for section in view["sections"] for card in section["cards"]]
+    tiles = [card for card in cards if card["type"] == "tile"]
+    assert all(
+        card["color"] == ("orange" if card["entity"].endswith("_heat_request") else "grey")
+        for card in tiles
+    )
+    templates = [Template(card["content"], hass) for card in cards if card["type"] == "markdown"]
+
+    def render():
+        return "\n".join(t.async_render(parse_result=False) for t in templates)
+
+    empty = render()
+    assert "暂无状态变化" in empty and "暂无燃烧时长分布" in empty
+    hass.states.async_set(
+        "sensor.cp_heating_state",
+        "heating",
+        {
+            "summary": "Heat summary",
+            "supply_summary": "Supply summary",
+            "recent_events": [
+                {"at": "2026-12-12T07:23:00+08:00", "summary": f"event-{i:02}"} for i in range(15)
+            ],
+        },
+    )
+    hass.states.async_set("sensor.cp_degree_days_today", "2", {"coverage": 0.917, "trusted": True})
+    hass.states.async_set(
+        "sensor.cp_living_room_comfort_verdict",
+        "ok",
+        {"compliance_pct": 98.2, "overheated_minutes": 0},
+    )
+    hass.states.async_set(
+        "sensor.cp_cycling_quality",
+        "ok",
+        {
+            "average_heating_burn_seconds": 150,
+            "heating_runtime_minutes_24h": 88,
+            "histogram_heating": dict(
+                zip(
+                    ("0-5m", "5-10m", "10-20m", "20-40m", "40-60m", "60m+"),
+                    range(101, 107),
+                    strict=True,
+                )
+            ),
+        },
+    )
+    live = render()
+    assert all(
+        x in live
+        for x in (
+            "Heat summary",
+            "Supply summary",
+            "07:23",
+            "event-09",
+            "91.7%",
+            "数据可信",
+            "98.2%",
+            "**0**",
+            "2.5 分钟",
+        )
+    )
+    assert "event-10" not in live and all(str(n) in live for n in range(101, 107))
+    detail = next(card for card in cards if card.get("title") == "组合明细")
+    assert {
+        row["entity"] for row in detail["entities"] if row["attribute"] != "dominant_threshold"
+    } == {"sensor.cp_combinations_24h"}

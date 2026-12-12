@@ -669,13 +669,13 @@ async def test_failed_revoke_preserves_request_and_retries(hass):
 
     # Pause while the adapter write fails.
     coordinator.control_mode = CONTROL_MODE_PAUSED
-    with patch.object(
-        coordinator.adapter, "async_set_hvac_mode", AsyncMock(return_value=False)
-    ):
+    with patch.object(coordinator.adapter, "async_set_hvac_mode", AsyncMock(return_value=False)):
         await run_cycle(coordinator, moment + timedelta(seconds=10))
 
     assert coordinator.state_machine.heat_requested is True
     assert coordinator._revoke_retry_at is not None
+    assert "撤销采暖请求失败" in coordinator.heat_summary
+    assert not any(event.get("mode") == "off" for event in coordinator.timeline)
 
     # Next cycle succeeds -> boiler turned off and retry state cleared.
     hass._climatepilot_calls.clear()
@@ -823,8 +823,8 @@ async def test_coordinator_schedules_active_wakeup_for_fsm_waits(hass):
         },
     )
     # Use real listener shutdown so we also verify timer cleanup.
-    coordinator.async_shutdown_listeners = (
-        ClimatePilotCoordinator.async_shutdown_listeners.__get__(coordinator)
+    coordinator.async_shutdown_listeners = ClimatePilotCoordinator.async_shutdown_listeners.__get__(
+        coordinator
     )
     coordinator._started_at = T0 - timedelta(hours=1)
     pin_clock(coordinator, T0)
@@ -859,3 +859,218 @@ async def test_coordinator_schedules_active_wakeup_for_fsm_waits(hass):
 
         coordinator.async_shutdown_listeners()
         cancel_handle.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("mode", "stale", "writes"),
+    [
+        (None, False, True),
+        ("apply", False, True),
+        ("suggest", False, False),
+        ("apply", True, False),
+    ],
+)
+async def test_ignition_recalibrates_before_heat_only_with_fresh_permission(
+    hass, mode, stale, writes
+):
+    c, _ = build(
+        hass,
+        **{
+            CONF_VERIFY_HEATING_ONLY: True,
+            CONF_VERIFY_SUPPLY_TEMP: True,
+            CONF_VERIFY_MIN_FLOW: True,
+            CONF_CONTROL_MODE: CONTROL_MODE_COORDINATE,
+            CONF_WEATHER_MODE: mode,
+        },
+    )
+    c._started_at = T0 - timedelta(hours=1)
+    assert c.weather.feedback_enabled
+    assert c.weather.mode == (mode or WEATHER_MODE_APPLY)
+    set_state(hass, OUTDOOR, "15")
+    hass.states.get(OUTDOOR).last_updated = T0 - timedelta(hours=2 if stale else 0)
+    attrs = {**hass.states.get(BOILER).attributes, "temperature": 52}
+    set_state(hass, BOILER, "off", attrs)
+    c.weather.note_applied(40, T0)
+    for offset in (0, 60, 240):
+        await run_cycle(c, T0 + timedelta(seconds=offset))
+    assert c.heat_decision.decision == "request_heat"
+    assert c.compensation.suggested == 40 and not c.compensation.should_apply
+    calls = [
+        (svc, data.get("temperature"))
+        for svc, data in calls_to(hass, "climate")
+        if data.get("entity_id") == BOILER
+    ]
+    expected = [("set_temperature", 40)] if writes else []
+    assert calls == [*expected, ("set_hvac_mode", None)]
+    assert [e["category"] for e in c.timeline if e["category"] in ("supply", "heat_command")] == (
+        ["supply"] if writes else []
+    ) + ["heat_command"]
+    if writes:
+        event = next(e for e in c.timeline if e["category"] == "supply")
+        assert (event["old_supply"], event["new_supply"]) == (52, 40)
+        assert "已下发 40.0" in c.supply_summary and "暂不下发" not in c.supply_summary
+    set_state(hass, BOILER, "heat", attrs)
+    hass._climatepilot_calls.clear()
+    await run_cycle(c, T0 + timedelta(minutes=5))
+    assert not [d for svc, d in calls_to(hass, "climate") if d.get("entity_id") == BOILER]
+
+
+async def test_decisions_are_bounded_and_identical_heartbeats_are_quiet(hass):
+    from custom_components.climatepilot.climate import ClimatePilotSystemThermostat
+    from custom_components.climatepilot.sensor import (
+        EffectiveSetpointSensor,
+        HeatingStateSensor,
+        SuggestedSupplyTempSensor,
+    )
+
+    c, _ = build(hass)
+    pin_clock(c)
+    events = []
+
+    async def capture(event):
+        events.append(dict(event.data))
+
+    unsubscribe = hass.bus.async_listen("climatepilot_decision", capture)
+    try:
+        await run_cycle(c)
+        initial = len(c.timeline)
+        await run_cycle(c, T0 + timedelta(seconds=5))
+        assert len(c.timeline) == initial
+        c.control_mode = "paused"
+        await run_cycle(c, T0 + timedelta(seconds=10))
+        await run_cycle(c, T0 + timedelta(seconds=15))
+        await hass.async_block_till_done()
+        assert events == list(c.timeline)
+        assert [e["category"] for e in events].count("control_mode") == 1
+    finally:
+        unsubscribe()
+    for i in range(33):
+        c._record_event(T0, "test", str(i))
+    assert len(c.timeline) == 30 and "timeline" not in c._state_payload()
+    attrs = HeatingStateSensor(c).extra_state_attributes
+    assert [event["summary"] for event in attrs["recent_events"]] == [
+        str(i) for i in range(32, 17, -1)
+    ]
+    thermostat = ClimatePilotSystemThermostat(c).extra_state_attributes
+    assert attrs["summary"] == thermostat["summary"] == c.heat_summary
+    assert attrs["supply_summary"] == thermostat["supply_summary"] == c.supply_summary
+    assert SuggestedSupplyTempSensor(c).extra_state_attributes["summary"] == c.supply_summary
+    assert EffectiveSetpointSensor(c, "living_room").extra_state_attributes[
+        "summary"
+    ] == c.zone_summary("living_room")
+
+
+async def test_burner_edges_on_diagnostic_path_and_manual_lifecycle(hass):
+    c, _ = build(hass)
+    pin_clock(c)
+    await run_cycle(c)
+    for seconds, state in [(10, "heating"), (20, "heating"), (80, "Standby"), (90, "Standby")]:
+        pin_clock(c, T0 + timedelta(seconds=seconds))
+        set_state(hass, BURNER, state)
+        await c._async_refresh_diagnostic_probes()
+    burns = [e for e in c.timeline if e["category"] == "burner"]
+    assert [e["burning"] for e in burns] == [True, False]
+    assert burns[-1]["duration"] == 70 and burns[-1]["kind"] == "heating"
+    zone = c.zones["living_room"]
+    c.arbiter.note_external_change(
+        zone, 21, T0, policy="fixed_duration", duration=timedelta(minutes=3)
+    )
+    for seconds in (100, 120, 180, 190):
+        await run_cycle(c, T0 + timedelta(seconds=seconds))
+    assert [e["target"] for e in c.timeline if e["category"] == "manual_override"] == [21, None]
+
+
+@pytest.mark.parametrize(
+    ("mode", "elapsed"), [("observe", 300), ("paused", 300), ("coordinate", 10)]
+)
+async def test_thermostat_refuses_when_zone_writes_disabled(hass, mode, elapsed):
+    from custom_components.climatepilot.climate import ClimatePilotSystemThermostat
+
+    c, _ = build(hass, **{CONF_CONTROL_MODE: mode})
+    pin_clock(c)
+    c._started_at = T0 - timedelta(seconds=elapsed)
+    await ClimatePilotSystemThermostat(c).async_set_temperature(temperature=23)
+    assert all(z.manual_override is None for z in c.zones.values())
+    assert not c.timeline and not hass._climatepilot_calls
+
+
+@pytest.mark.parametrize(("target", "expected"), [(28, 24), (12, 18), (22.5, 22.5)])
+async def test_thermostat_writes_clamped_target_and_respects_existing_p1(hass, target, expected):
+    from custom_components.climatepilot.climate import ClimatePilotSystemThermostat
+
+    zones = full_options()[CONF_ZONES]
+    zones[0].update(min_temp=18, max_temp=24, override_policy="fixed_duration", override_minutes=45)
+    c, _ = build(hass, **{CONF_CONTROL_MODE: CONTROL_MODE_COORDINATE, CONF_ZONES: zones})
+    pin_clock(c)
+    c._started_at = T0 - timedelta(hours=1)
+    held = c.arbiter.note_external_change(c.zones["master_bedroom"], 19, T0, policy="indefinite")
+    thermostat = ClimatePilotSystemThermostat(c)
+    thermostat.entity_id = "climate.cp_system_thermostat"
+    with patch.object(c, "async_request_refresh", AsyncMock()) as refresh:
+        await thermostat.async_set_temperature(temperature=target)
+        refresh.assert_awaited_once()
+    await run_cycle(c)
+    living = c.zones["living_room"]
+    assert living.manual_override.value == living.effective_setpoint == expected
+    assert living.manual_override.until == T0 + timedelta(minutes=45)
+    assert living.manual_override.source_entity == thermostat.entity_id
+    assert c.zones["master_bedroom"].manual_override is held
+    assert [
+        d["temperature"]
+        for svc, d in calls_to(hass, "climate")
+        if svc == "set_temperature" and d["entity_id"] == LIVING
+    ] == [expected]
+    assert any(event["category"] == "system_target" for event in c.timeline)
+    with (
+        patch.object(c, "async_request_refresh", AsyncMock()),
+        patch.object(c, "_async_save_state", AsyncMock()),
+    ):
+        await c.async_resume_auto("living_room")
+    assert c.timeline[-1]["target"] is None
+
+
+async def test_failed_calibration_does_not_start_heat_at_old_temperature(hass):
+    c, _ = build(
+        hass,
+        **{
+            CONF_VERIFY_HEATING_ONLY: True,
+            CONF_VERIFY_SUPPLY_TEMP: True,
+            CONF_VERIFY_MIN_FLOW: True,
+            CONF_CONTROL_MODE: CONTROL_MODE_COORDINATE,
+        },
+    )
+    pin_clock(c)
+    c._started_at = T0 - timedelta(hours=1)
+    set_state(hass, BOILER, "off", {**hass.states.get(BOILER).attributes, "temperature": 52})
+    with patch.object(c.adapter, "async_set_supply_temperature", AsyncMock(return_value=False)):
+        for offset in (0, 60, 240, 270):
+            await run_cycle(c, T0 + timedelta(seconds=offset))
+    assert not c.state_machine.heat_requested
+    assert "校准失败" in c.heat_summary and "下发失败" in c.supply_summary
+    assert not any(d.get("entity_id") == BOILER for _, d in calls_to(hass, "climate"))
+    assert [e["category"] for e in c.timeline].count("heat_start_failed") == 1
+    await run_cycle(c, T0 + timedelta(seconds=300))
+    assert c.state_machine.heat_requested and "失败" not in c.heat_summary
+
+
+async def test_feedback_uses_same_cycle_comfort_and_freezes_on_conflict(hass):
+    from types import SimpleNamespace
+
+    from custom_components.climatepilot.const import (
+        COMFORT_OVERHEATING,
+        COMFORT_UNDERHEATING,
+        REASON_FEEDBACK_CONFLICT,
+    )
+
+    c, _ = build(hass)
+    cold = SimpleNamespace(verdict=COMFORT_UNDERHEATING)
+    hot = SimpleNamespace(verdict=COMFORT_OVERHEATING)
+    with patch.object(
+        c.comfort_analyser, "verdicts", return_value={"living_room": hot}
+    ) as verdicts:
+        await run_cycle(c)
+        assert c.compensation.feedback_trim == -1
+        verdicts.return_value = {"living_room": hot, "master_bedroom": cold}
+        await run_cycle(c, T0 + timedelta(hours=1))
+    assert c.compensation.feedback_trim == -1
+    assert REASON_FEEDBACK_CONFLICT in c.compensation.reason_codes

@@ -44,7 +44,8 @@
           "supply_design": "Supply temperature at the design point",
           "supply_eco": "Supply temperature at the eco end",
           "supply_min": "Minimum supply temperature",
-          "supply_max": "Maximum supply temperature"
+          "supply_max": "Maximum supply temperature",
+          "night_offset": "Night supply temperature offset"
         }
       },
       "zones": {
@@ -56,7 +57,7 @@
       },
       "control_mode": {
         "title": "Control mode",
-        "description": "Running in Observe for a few days first is recommended; switch to Coordinate once the readings and demand detection look right.",
+        "description": "Observe only shows recommendations. With all three checks confirmed, Coordinate allows weather compensation to set the supply temperature by default. Room feedback starts enabled with a ±3 °C limit. You can adjust it under Heat source and weather compensation.",
         "data": {
           "control_mode": "Control mode"
         }
@@ -70,7 +71,7 @@
       "zone_duplicate": "The same thermostat cannot be assigned to two zones.",
       "zone_is_boiler": "The heat source entity cannot also be a room thermostat.",
       "zone_not_found": "That room thermostat could not be found.",
-      "invalid_curve": "Invalid curve: outdoor_stop must exceed outdoor_design, supply_max must exceed supply_min, and both supply points must lie inside that window.",
+      "invalid_curve": "The outdoor end point must exceed the design point. The supply maximum must exceed the minimum and both supply points must fall within that range. Choose a night offset from −10 to 0 °C in 0.5 °C steps.",
       "invalid_range": "The allowed minimum must be lower than the allowed maximum.",
       "unknown": "Unknown error, check the logs."
     },
@@ -138,11 +139,12 @@
       },
       "heat_source": {
         "title": "Heat source and weather compensation",
-        "description": "Change the boiler entity, the outdoor temperature source, the compensation curve and the device-semantics attestations. Clearing any attestation sends the integration back to suggest-only mode.",
+        "description": "All three checks must be confirmed before Coordinate can control the heat source. Set the night offset to zero to skip the setback. Room feedback lowers the supply target for overheating and raises it for underheating by up to 1 °C per hour. Conflicting rooms hold the current adjustment.",
         "data": {
           "boiler_entity": "Heat source climate entity",
           "burner_state_entity": "Burner state sensor (optional)",
           "return_temp_entity": "Return temperature sensor (optional)",
+          "supply_probe_entity": "External supply pipe probe (optional)",
           "outdoor_temperature_entity": "Outdoor temperature sensor (optional)",
           "outdoor_stale_minutes": "Reading considered stale after (minutes)",
           "weather_mode": "Weather compensation mode",
@@ -152,6 +154,9 @@
           "supply_eco": "Supply temperature at the eco end",
           "supply_min": "Minimum supply temperature",
           "supply_max": "Maximum supply temperature",
+          "night_offset": "Night supply temperature offset",
+          "weather_feedback_enabled": "Adjust supply temperature using room feedback",
+          "weather_feedback_max_trim": "Maximum adjustment in either direction",
           "verify_set_hvac_mode_heating_only": "Confirmed: turning heating off does not affect DHW",
           "verify_set_temperature_is_supply": "Confirmed: the setpoint is the heating supply temperature",
           "verify_min_flow_hydraulics": "Confirmed: hydraulics signed off"
@@ -197,7 +202,8 @@
       "no_hvac_modes": "The entity reports no hvac_modes, so safe control cannot be confirmed.",
       "outdoor_not_found": "That temperature sensor could not be found.",
       "invalid_schedule": "Invalid schedule. Use HH:MM=temperature separated by / or newlines.",
-      "invalid_curve": "Invalid curve parameters.",
+      "invalid_curve": "Check the curve settings. Choose a night offset from −10 to 0 °C in 0.5 °C steps.",
+      "invalid_feedback": "Check the room feedback switch and choose a limit from 1 to 6 °C in 0.5 °C steps.",
       "invalid_range": "The allowed minimum must be lower than the allowed maximum.",
       "invalid_delta_t_range": "The healthy delta-T lower bound must be below the upper bound.",
       "unknown": "Unknown error, check the logs."

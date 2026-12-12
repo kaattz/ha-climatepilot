@@ -21,7 +21,9 @@ from __future__ import annotations
 
 import json
 import re
+from collections import deque
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -50,6 +52,7 @@ from custom_components.climatepilot.binary_sensor import (
     UnderheatingBinarySensor,
 )
 from custom_components.climatepilot.button import ReassessButton, ResumeAutoButton
+from custom_components.climatepilot.climate import ClimatePilotSystemThermostat
 from custom_components.climatepilot.const import (
     ADVICE_LOWER_SUPPLY,
     ADVICE_NONE,
@@ -95,6 +98,7 @@ from custom_components.climatepilot.const import (
 from custom_components.climatepilot.models import (
     ManualOverride,
     SetpointDecision,
+    WeatherCurve,
     ZoneState,
 )
 from custom_components.climatepilot.number import SupplyTemperatureOverrideNumber
@@ -129,6 +133,7 @@ from custom_components.climatepilot.switch import (
     AuxiliaryLoadSwitch,
     HeatingSeasonSwitch,
 )
+from custom_components.climatepilot.weather_compensator import WeatherCompensator, WeatherReading
 
 COMPONENT_DIR = Path(__file__).resolve().parents[1] / "custom_components" / "climatepilot"
 DASHBOARD_FILE = Path(__file__).resolve().parents[1] / "dashboards" / "climatepilot.yaml"
@@ -251,6 +256,8 @@ class FakeCompensation:
         quality: str = FEEDBACK_VALID,
     ) -> None:
         self.suggested = suggested
+        self.base_suggested = 43.5
+        self.feedback_trim = -1.0
         self.outdoor = outdoor
         self.quality = quality
         self.reason_codes = ("schedule_transition",)
@@ -564,6 +571,9 @@ class FakeWeather:
 
     def __init__(self, last_applied: float | None = 42.5) -> None:
         self.last_applied = last_applied
+        self.feedback_enabled = True
+        self.feedback_trim = 0.0
+        self.curve = WeatherCurve(night_offset=-1.5)
 
 
 class FakeStateMachine:
@@ -632,6 +642,11 @@ class FakeCoordinator:
             for zone_id in self.zones
         }
         self.heat_state = FSM_HEATING
+        self.heat_summary = "客厅正在要热"
+        self.supply_summary = "曲线 43.5℃ + 室温闭环 -1.0℃"
+        self.timeline = deque(maxlen=30)
+        self.active_zone_count = 2
+        self.unknown_zone_count = 0
         self.heat_decision = SimpleNamespace(
             state=FSM_HEATING,
             decision="request_heat",
@@ -651,6 +666,7 @@ class FakeCoordinator:
         }
         self.state_machine = FakeStateMachine(capabilities)
         self.weather = FakeWeather()
+        self.weather_night = False
         self.last_update_success = True
 
         # --- V0.2 surfaces (INTERFACES_V0.2.md 3.4) -----------------------
@@ -687,6 +703,7 @@ class FakeCoordinator:
         self.async_resume_auto = AsyncMock()
         self.async_set_zone_mode = AsyncMock()
         self.async_set_supply_temperature = AsyncMock()
+        self.async_set_system_target_temperature = AsyncMock()
         self.async_reassess = AsyncMock()
         self.async_set_zone_aux_load = AsyncMock()
 
@@ -727,6 +744,9 @@ class FakeCoordinator:
     def setpoint_source(self, zone_id: str) -> str | None:
         decision = self.zone_decisions.get(zone_id)
         return decision.source if decision else None
+
+    def zone_summary(self, zone_id: str) -> str:
+        return f"{self.zones[zone_id].name} 当前 20.5℃"
 
     def reason_codes_for(self, zone_id: str) -> list[str]:
         decision = self.zone_decisions.get(zone_id)
@@ -1713,6 +1733,88 @@ def test_heating_state_sensor_maps_fsm_constants() -> None:
     assert entity.options == list(ENTITY_STRINGS["sensor"]["heating_state"]["state"])
 
 
+def test_heating_entities_share_summaries_and_show_latest_fifteen_events() -> None:
+    coordinator = FakeCoordinator(compensation=FakeCompensation())
+    sensor = HeatingStateSensor(coordinator)
+    assert sensor.extra_state_attributes["recent_events"] == []
+    events = [{"summary": f"事件 {index}"} for index in range(22)]
+    coordinator.timeline.extend(events)
+    thermostat = ClimatePilotSystemThermostat(coordinator)
+    for entity in (sensor, thermostat):
+        attrs = entity.extra_state_attributes
+        assert attrs["summary"] == coordinator.heat_summary
+        assert attrs["supply_summary"] == coordinator.supply_summary
+    assert sensor.extra_state_attributes["recent_events"] == events[::-1][:15]
+    assert list(coordinator.timeline) == events
+
+
+@pytest.mark.asyncio
+async def test_whole_home_target_delegates_to_coordinator_with_source() -> None:
+    coordinator = FakeCoordinator()
+    thermostat = ClimatePilotSystemThermostat(coordinator)
+    thermostat.entity_id = "climate.cp_system_thermostat"
+    await thermostat.async_set_temperature()
+    coordinator.async_set_system_target_temperature.assert_not_awaited()
+    await thermostat.async_set_temperature(temperature="22.5")
+    coordinator.async_set_system_target_temperature.assert_awaited_once_with(
+        22.5, source_entity=thermostat.entity_id
+    )
+
+
+def test_supply_sensor_includes_feedback_context() -> None:
+    coordinator = FakeCoordinator(compensation=FakeCompensation())
+    attrs = SuggestedSupplyTempSensor(coordinator).extra_state_attributes
+    assert attrs["summary"] == coordinator.supply_summary
+    assert attrs["base_suggested"] == 43.5
+    assert attrs["feedback_trim"] == -1.0
+    assert attrs["feedback_enabled"] is True
+    assert attrs["night_offset"] == -1.5
+
+
+@pytest.mark.parametrize(
+    ("night", "outdoor", "trim"), [(False, -26, -1), (True, 3, 1), (True, 32, 0)]
+)
+def test_weather_curve_tracks_real_suggestion_and_clipping(night, outdoor, trim):
+    curve = WeatherCurve(outdoor_stop=9, supply_min=40, supply_max=48, night_offset=-1.5)
+    engine = WeatherCompensator(curve, feedback_enabled=True)
+    result = engine.evaluate(
+        WeatherReading(outdoor, T0, FEEDBACK_VALID),
+        T0,
+        night=night,
+        overheating_zones=int(trim < 0),
+        underheating_zones=int(trim > 0),
+    )
+    coordinator = FakeCoordinator(compensation=result)
+    coordinator.weather = engine
+    coordinator.weather_night = night
+    sensor = SuggestedSupplyTempSensor(coordinator)
+    attrs = sensor.extra_state_attributes
+    payload = attrs["weather_curve"]
+    points = payload["points"]
+    assert "weather_curve" in sensor._unrecorded_attributes
+    assert attrs["feedback_trim"] == trim and payload["night"] is night
+    assert payload["supply_design"] == 45
+    assert dict(points)[outdoor] == pytest.approx(sensor.native_value)
+    assert len(points) <= 7
+    assert points[0][1] == 48 and points[-1][1] == 40
+    # Interpolation must agree with the engine even around the two clamp points.
+    for (x0, y0), (x1, y1) in pairwise(points):
+        assert x0 < x1
+        at = T0 + timedelta(seconds=1)
+        midpoint = engine.evaluate(
+            WeatherReading((x0 + x1) / 2, at, FEEDBACK_VALID), at, night=night
+        )
+        assert (y0 + y1) / 2 == pytest.approx(midpoint.suggested)
+
+
+def test_flat_weather_curve_without_reading():
+    coordinator = FakeCoordinator(compensation=None)
+    coordinator.weather.curve = WeatherCurve(supply_eco=45)
+    sensor = SuggestedSupplyTempSensor(coordinator)
+    assert sensor.native_value is None
+    assert {y for _, y in sensor.extra_state_attributes["weather_curve"]["points"]} == {45}
+
+
 def test_active_zones_sensor_never_invents_zero() -> None:
     """Unknown demand is unknown, not 'no demand' (design doc 6.1)."""
     coordinator = FakeCoordinator(compensation=FakeCompensation())
@@ -1757,6 +1859,15 @@ def test_burner_sensors_map_statistics() -> None:
     # Design doc 8: DHW contamination must be visible on the entity.
     assert starts.extra_state_attributes["includes_dhw"] is False
     assert duration.extra_state_attributes["kind"] == "heating"
+    assert duration.extra_state_attributes["quality"] == FEEDBACK_VALID
+
+
+def test_last_burn_reports_unknown_feedback_for_history():
+    coordinator = FakeCoordinator(burner=make_burner_snapshot(quality="uncertain"))
+    sensor = LastBurnDurationSensor(coordinator)
+    assert sensor.extra_state_attributes["quality"] == "uncertain"
+    coordinator.diagnostics_snapshot = {}
+    assert sensor.extra_state_attributes["quality"] is None
 
 
 def test_burner_sensors_flag_dhw_contamination() -> None:
@@ -1785,6 +1896,7 @@ def test_effective_setpoint_sensor_explains_value() -> None:
 
     attributes = entity.extra_state_attributes
     assert attributes["base"] == 21.0
+    assert attributes["summary"] == coordinator.zone_summary("living_room")
     assert attributes["adjustment_delta"] == 0.5
     assert attributes["source"] == SOURCE_SCHEDULE
     assert attributes["reason_codes"] == ["schedule_transition"]
@@ -2061,6 +2173,18 @@ def test_cycling_quality_sensor_maps_quality_constants() -> None:
     assert attributes["grade_dhw_24h"] == {"poor": 1}
 
 
+def test_cycling_quality_reports_heating_only_distribution_and_runtime() -> None:
+    histogram = {"0-5m": 1, "5-10m": 0, "10-20m": 1, "20-40m": 0, "40-60m": 0, "60m+": 0}
+    burner = make_burner_snapshot(
+        histogram_heating=histogram, heating_runtime_24h=908, average_heating_burn_seconds=454
+    )
+    attrs = CyclingQualitySensor(FakeCoordinator(burner=burner)).extra_state_attributes
+    assert attrs["histogram_heating"] == histogram
+    assert attrs["heating_runtime_24h"] == 908
+    assert attrs["heating_runtime_minutes_24h"] == 15.1
+    assert attrs["average_heating_burn_seconds"] == 454
+
+
 def test_cycling_quality_sensor_refuses_an_untranslatable_value() -> None:
     """A state the enum translation cannot render must not be published."""
     coordinator = FakeCoordinator(
@@ -2075,6 +2199,8 @@ def test_cycling_quality_unknown_without_a_burner_reading() -> None:
     coordinator.diagnostics_snapshot = {}
     entity = CyclingQualitySensor(coordinator)
     assert entity.native_value == QUALITY_UNKNOWN
+    assert entity.extra_state_attributes["heating_runtime_minutes_24h"] is None
+    assert entity.extra_state_attributes["average_heating_burn_seconds"] is None
 
 
 def test_unexplained_burns_sensor_reads_the_diagnostic_count() -> None:
@@ -2812,6 +2938,9 @@ class TestCoordinatorDoubleMatchesReality:
 
     #: Attributes the platform layer reads off the coordinator.
     REQUIRED_ATTRS = (
+        "timeline",
+        "heat_summary",
+        "supply_summary",
         "system_id",
         "name",
         "control_mode",
@@ -2846,6 +2975,8 @@ class TestCoordinatorDoubleMatchesReality:
 
     #: Methods the platform layer calls on the coordinator.
     REQUIRED_METHODS = (
+        "async_set_system_target_temperature",
+        "zone_summary",
         "async_set_control_mode",
         "async_resume_auto",
         "async_set_zone_mode",

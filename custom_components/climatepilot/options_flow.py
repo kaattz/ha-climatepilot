@@ -32,6 +32,7 @@ from .const import (
     CONF_BURNER_STATE_ENTITY,
     CONF_CONDENSING_RETURN_C,
     CONF_CONTROL_MODE,
+    CONF_CURVE_NIGHT_OFFSET,
     CONF_DEGREE_DAY_BASE_C,
     CONF_DELTA_T_HEALTHY_MAX,
     CONF_DELTA_T_HEALTHY_MIN,
@@ -51,6 +52,8 @@ from .const import (
     CONF_VERIFY_MIN_FLOW,
     CONF_VERIFY_SUPPLY_TEMP,
     CONF_WEATHER_CURVE,
+    CONF_WEATHER_FEEDBACK_ENABLED,
+    CONF_WEATHER_FEEDBACK_MAX_TRIM,
     CONF_WEATHER_MODE,
     CONF_ZONE_ACTION_ENTITY,
     CONF_ZONE_AUX_LOAD,
@@ -85,6 +88,8 @@ from .const import (
     DEFAULT_SHORT_CYCLE_SECONDS,
     DEFAULT_STARTUP_GRACE,
     DEFAULT_TARGET_STEP,
+    DEFAULT_WEATHER_FEEDBACK_ENABLED,
+    DEFAULT_WEATHER_FEEDBACK_MAX_TRIM,
     DEFAULT_WEATHER_STALE_AFTER,
     DEFAULT_ZONE_TOLERANCE,
     OVERRIDE_NEXT_SCHEDULE,
@@ -130,10 +135,8 @@ ZONE_MENU_OPTIONS: Final = [STEP_ZONE_DETAIL, STEP_SCHEDULE]
 # ---------------------------------------------------------------------------
 # Weather-curve field keys.
 #
-# ``const.py`` deliberately carries no per-field keys for the curve: the shape
-# is owned by ``models.WeatherCurve`` (frozen). These aliases keep the schema
-# readable, and ``test_translations_sync`` asserts every one of them is a real
-# ``WeatherCurve`` field so the two cannot drift apart.
+# The editable fields must match ``models.WeatherCurve`` exactly.
+# ``test_translations_sync`` checks the field names and both forms' labels.
 # ---------------------------------------------------------------------------
 CONF_CURVE_OUTDOOR_DESIGN: Final = "outdoor_design"
 CONF_CURVE_OUTDOOR_STOP: Final = "outdoor_stop"
@@ -149,6 +152,7 @@ CURVE_FIELD_KEYS: Final = (
     CONF_CURVE_SUPPLY_ECO,
     CONF_CURVE_SUPPLY_MIN,
     CONF_CURVE_SUPPLY_MAX,
+    CONF_CURVE_NIGHT_OFFSET,
 )
 
 VERIFY_KEYS: Final = (
@@ -543,6 +547,20 @@ def zone_schedule_text(zone: Mapping[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 # Weather curve
 # ---------------------------------------------------------------------------
+def default_weather_mode(config: Mapping[str, Any]) -> str:
+    """New and legacy entries default to apply only after all three checks."""
+    return WEATHER_MODE_APPLY if all(config.get(k) for k in VERIFY_KEYS) else WEATHER_MODE_SUGGEST
+
+
+class _FeedbackSelector(selector.BooleanSelector):
+    """Reject malformed input before HA can coerce a string like 'false' to True."""
+
+    def __call__(self, data: Any) -> bool:
+        if not isinstance(data, bool):
+            raise vol.Invalid("Expected a boolean")
+        return data
+
+
 def curve_defaults(config: Mapping[str, Any]) -> dict[str, float]:
     """Return the current curve as a plain dict (model defaults when unset)."""
     return WeatherCurve.from_dict(config.get(CONF_WEATHER_CURVE)).to_dict()
@@ -553,6 +571,7 @@ def curve_schema(config: Mapping[str, Any]) -> vol.Schema:
     curve = curve_defaults(config)
     outdoor = {"minimum": CURVE_OUTDOOR_LOW, "maximum": CURVE_OUTDOOR_HIGH, "step": 0.5}
     supply = {"minimum": CURVE_SUPPLY_LOW, "maximum": CURVE_SUPPLY_HIGH, "step": 0.5}
+    night = {"minimum": -10.0, "maximum": 0.0, "step": 0.5}
     fields: dict[Any, Any] = {}
     for key, bounds, mode in (
         (CONF_CURVE_OUTDOOR_DESIGN, outdoor, selector.NumberSelectorMode.BOX),
@@ -561,6 +580,7 @@ def curve_schema(config: Mapping[str, Any]) -> vol.Schema:
         (CONF_CURVE_SUPPLY_ECO, supply, selector.NumberSelectorMode.SLIDER),
         (CONF_CURVE_SUPPLY_MIN, supply, selector.NumberSelectorMode.SLIDER),
         (CONF_CURVE_SUPPLY_MAX, supply, selector.NumberSelectorMode.SLIDER),
+        (CONF_CURVE_NIGHT_OFFSET, night, selector.NumberSelectorMode.SLIDER),
     ):
         marker, field = number_field(
             key,
@@ -597,6 +617,9 @@ def validate_curve(curve: Mapping[str, Any]) -> str | None:
     supply_eco = _as_float(curve.get(CONF_CURVE_SUPPLY_ECO))
     supply_min = _as_float(curve.get(CONF_CURVE_SUPPLY_MIN))
     supply_max = _as_float(curve.get(CONF_CURVE_SUPPLY_MAX))
+    night = _as_float(curve.get(CONF_CURVE_NIGHT_OFFSET, 0.0))
+    if night is None or not -10.0 <= night <= 0.0 or night % 0.5:
+        return "invalid_curve"
 
     if None in (
         outdoor_design,
@@ -850,6 +873,117 @@ def energy_schema(config: Mapping[str, Any]) -> vol.Schema:
     return vol.Schema({gas_meter: gas_meter_field, base: base_field})
 
 
+def zone_detail_schema(zone: Mapping[str, Any]) -> vol.Schema:
+    """Fields of one room's strategy editor."""
+    min_temp, min_field = number_field(
+        CONF_ZONE_MIN_TEMP,
+        zone.get(CONF_ZONE_MIN_TEMP),
+        default=float(DEFAULT_MIN_TEMP),
+        minimum=ZONE_TEMP_MIN,
+        maximum=ZONE_TEMP_MAX,
+        step=0.5,
+        unit="°C",
+        mode=selector.NumberSelectorMode.SLIDER,
+    )
+    max_temp, max_field = number_field(
+        CONF_ZONE_MAX_TEMP,
+        zone.get(CONF_ZONE_MAX_TEMP),
+        default=float(DEFAULT_MAX_TEMP),
+        minimum=ZONE_TEMP_MIN,
+        maximum=ZONE_TEMP_MAX,
+        step=0.5,
+        unit="°C",
+        mode=selector.NumberSelectorMode.SLIDER,
+    )
+    step_key, step_field = number_field(
+        CONF_ZONE_STEP,
+        zone.get(CONF_ZONE_STEP),
+        default=float(DEFAULT_TARGET_STEP),
+        minimum=ZONE_STEP_LOW,
+        maximum=ZONE_STEP_HIGH,
+        step=0.1,
+        unit="°C",
+    )
+    tolerance, tolerance_field = number_field(
+        CONF_ZONE_TOLERANCE,
+        zone.get(CONF_ZONE_TOLERANCE),
+        default=float(DEFAULT_ZONE_TOLERANCE),
+        minimum=TOLERANCE_LOW,
+        maximum=TOLERANCE_HIGH,
+        step=0.05,
+        unit="°C",
+    )
+    minutes, minutes_field = number_field(
+        CONF_ZONE_OVERRIDE_MINUTES,
+        zone.get(CONF_ZONE_OVERRIDE_MINUTES),
+        default=float(DEFAULT_OVERRIDE_MINUTES),
+        minimum=0,
+        maximum=OVERRIDE_MINUTES_MAX,
+        step=5,
+        unit="min",
+    )
+    return vol.Schema(
+        {
+            vol.Required(
+                CONF_ZONE_NAME,
+                default=str(zone.get(CONF_ZONE_NAME) or ""),
+                description={"suggested_value": zone.get(CONF_ZONE_NAME)},
+            ): selector.TextSelector(),
+            vol.Required(
+                CONF_ZONE_MODE,
+                default=str(zone.get(CONF_ZONE_MODE) or ZONE_MODE_AUTO),
+            ): zone_mode_selector(),
+            min_temp: min_field,
+            max_temp: max_field,
+            step_key: step_field,
+            tolerance: tolerance_field,
+            vol.Required(
+                CONF_ZONE_OVERRIDE_POLICY,
+                default=str(zone.get(CONF_ZONE_OVERRIDE_POLICY) or OVERRIDE_NEXT_SCHEDULE),
+            ): override_policy_selector(),
+            minutes: minutes_field,
+            vol.Required(
+                CONF_ZONE_COLD_ADJUSTMENT,
+                default=bool(zone.get(CONF_ZONE_COLD_ADJUSTMENT, False)),
+            ): selector.BooleanSelector(),
+            vol.Required(
+                CONF_ZONE_AUX_LOAD,
+                default=bool(zone.get(CONF_ZONE_AUX_LOAD, False)),
+            ): selector.BooleanSelector(),
+        }
+    )
+
+
+def heat_source_schema(config: Mapping[str, Any]) -> vol.Schema:
+    """Shared heat-source bindings, curve, feedback and verification fields."""
+    feedback = config.get(CONF_WEATHER_FEEDBACK_ENABLED, DEFAULT_WEATHER_FEEDBACK_ENABLED)
+    max_trim = config.get(CONF_WEATHER_FEEDBACK_MAX_TRIM, DEFAULT_WEATHER_FEEDBACK_MAX_TRIM)
+    trim_key, trim_field = number_field(
+        CONF_WEATHER_FEEDBACK_MAX_TRIM,
+        max_trim,
+        default=DEFAULT_WEATHER_FEEDBACK_MAX_TRIM,
+        minimum=1.0,
+        maximum=6.0,
+        step=0.5,
+        unit="°C",
+        mode=selector.NumberSelectorMode.SLIDER,
+    )
+    return vol.Schema(
+        {
+            **boiler_schema(config).schema,
+            **outdoor_schema(config).schema,
+            vol.Required(
+                CONF_WEATHER_MODE,
+                default=config.get(CONF_WEATHER_MODE) or default_weather_mode(config),
+            ): weather_mode_selector(),
+            **curve_schema(config).schema,
+            vol.Required(CONF_WEATHER_FEEDBACK_ENABLED, default=feedback): _FeedbackSelector(),
+            trim_key: trim_field,
+            **verify_schema(config).schema,
+        }
+    )
+
+
 # ---------------------------------------------------------------------------
 # Options flow
 # ---------------------------------------------------------------------------
@@ -1000,88 +1134,8 @@ class ClimatePilotOptionsFlow(OptionsFlowWithReload):
 
         return self.async_show_form(
             step_id=STEP_ZONE_DETAIL,
-            data_schema=self._zone_detail_schema(zone),
+            data_schema=zone_detail_schema(zone),
             errors=errors,
-        )
-
-    def _zone_detail_schema(self, zone: Mapping[str, Any]) -> vol.Schema:
-        """Fields of one room's strategy editor."""
-        min_temp, min_field = number_field(
-            CONF_ZONE_MIN_TEMP,
-            zone.get(CONF_ZONE_MIN_TEMP),
-            default=float(DEFAULT_MIN_TEMP),
-            minimum=ZONE_TEMP_MIN,
-            maximum=ZONE_TEMP_MAX,
-            step=0.5,
-            unit="°C",
-            mode=selector.NumberSelectorMode.SLIDER,
-        )
-        max_temp, max_field = number_field(
-            CONF_ZONE_MAX_TEMP,
-            zone.get(CONF_ZONE_MAX_TEMP),
-            default=float(DEFAULT_MAX_TEMP),
-            minimum=ZONE_TEMP_MIN,
-            maximum=ZONE_TEMP_MAX,
-            step=0.5,
-            unit="°C",
-            mode=selector.NumberSelectorMode.SLIDER,
-        )
-        step_key, step_field = number_field(
-            CONF_ZONE_STEP,
-            zone.get(CONF_ZONE_STEP),
-            default=float(DEFAULT_TARGET_STEP),
-            minimum=ZONE_STEP_LOW,
-            maximum=ZONE_STEP_HIGH,
-            step=0.1,
-            unit="°C",
-        )
-        tolerance, tolerance_field = number_field(
-            CONF_ZONE_TOLERANCE,
-            zone.get(CONF_ZONE_TOLERANCE),
-            default=float(DEFAULT_ZONE_TOLERANCE),
-            minimum=TOLERANCE_LOW,
-            maximum=TOLERANCE_HIGH,
-            step=0.05,
-            unit="°C",
-        )
-        minutes, minutes_field = number_field(
-            CONF_ZONE_OVERRIDE_MINUTES,
-            zone.get(CONF_ZONE_OVERRIDE_MINUTES),
-            default=float(DEFAULT_OVERRIDE_MINUTES),
-            minimum=0,
-            maximum=OVERRIDE_MINUTES_MAX,
-            step=5,
-            unit="min",
-        )
-        return vol.Schema(
-            {
-                vol.Required(
-                    CONF_ZONE_NAME,
-                    default=str(zone.get(CONF_ZONE_NAME) or ""),
-                    description={"suggested_value": zone.get(CONF_ZONE_NAME)},
-                ): selector.TextSelector(),
-                vol.Required(
-                    CONF_ZONE_MODE,
-                    default=str(zone.get(CONF_ZONE_MODE) or ZONE_MODE_AUTO),
-                ): zone_mode_selector(),
-                min_temp: min_field,
-                max_temp: max_field,
-                step_key: step_field,
-                tolerance: tolerance_field,
-                vol.Required(
-                    CONF_ZONE_OVERRIDE_POLICY,
-                    default=str(zone.get(CONF_ZONE_OVERRIDE_POLICY) or OVERRIDE_NEXT_SCHEDULE),
-                ): override_policy_selector(),
-                minutes: minutes_field,
-                vol.Required(
-                    CONF_ZONE_COLD_ADJUSTMENT,
-                    default=bool(zone.get(CONF_ZONE_COLD_ADJUSTMENT, False)),
-                ): selector.BooleanSelector(),
-                vol.Required(
-                    CONF_ZONE_AUX_LOAD,
-                    default=bool(zone.get(CONF_ZONE_AUX_LOAD, False)),
-                ): selector.BooleanSelector(),
-            }
         )
 
     # -- schedule ------------------------------------------------------
@@ -1131,12 +1185,20 @@ class ClimatePilotOptionsFlow(OptionsFlowWithReload):
         """Edit the boiler, its sensors, the curve and the attestations."""
         config = self.config
         errors: dict[str, str] = {}
+        feedback = config.get(CONF_WEATHER_FEEDBACK_ENABLED, DEFAULT_WEATHER_FEEDBACK_ENABLED)
+        max_trim = config.get(CONF_WEATHER_FEEDBACK_MAX_TRIM, DEFAULT_WEATHER_FEEDBACK_MAX_TRIM)
 
         if user_input is not None:
             boiler = user_input[CONF_BOILER_ENTITY]
             boiler_error = error_key_for_climate(self.hass, boiler)
             curve = curve_from_input(user_input)
             curve_error = validate_curve(curve)
+            enabled = user_input.get(CONF_WEATHER_FEEDBACK_ENABLED, feedback)
+            trim = _as_float(user_input.get(CONF_WEATHER_FEEDBACK_MAX_TRIM, max_trim))
+            if not isinstance(enabled, bool):
+                errors[CONF_WEATHER_FEEDBACK_ENABLED] = "invalid_feedback"
+            if trim is None or not 1.0 <= trim <= 6.0 or trim % 0.5:
+                errors[CONF_WEATHER_FEEDBACK_MAX_TRIM] = "invalid_feedback"
             if boiler_error:
                 errors[CONF_BOILER_ENTITY] = boiler_error
             if curve_error:
@@ -1153,23 +1215,14 @@ class ClimatePilotOptionsFlow(OptionsFlowWithReload):
                 config[CONF_OUTDOOR_TEMP_ENTITY] = outdoor
                 config[CONF_OUTDOOR_STALE_MINUTES] = float(user_input[CONF_OUTDOOR_STALE_MINUTES])
                 config[CONF_WEATHER_MODE] = str(user_input[CONF_WEATHER_MODE])
+                config[CONF_WEATHER_FEEDBACK_ENABLED] = enabled
+                config[CONF_WEATHER_FEEDBACK_MAX_TRIM] = trim
                 config[CONF_WEATHER_CURVE] = curve
                 for key in VERIFY_KEYS:
                     config[key] = bool(user_input.get(key, False))
                 return self._save()
 
-        schema = vol.Schema(
-            {
-                **boiler_schema(config).schema,
-                **outdoor_schema(config).schema,
-                vol.Required(
-                    CONF_WEATHER_MODE,
-                    default=str(config.get(CONF_WEATHER_MODE) or WEATHER_MODE_SUGGEST),
-                ): weather_mode_selector(),
-                **curve_schema(config).schema,
-                **verify_schema(config).schema,
-            }
-        )
+        schema = heat_source_schema(config)
         return self.async_show_form(step_id=STEP_HEAT_SOURCE, data_schema=schema, errors=errors)
 
     # -- probes --------------------------------------------------------
@@ -1257,9 +1310,11 @@ __all__ = [
     "curve_schema",
     "default_zone_config",
     "diagnostics_schema",
+    "energy_schema",
     "error_key_for_climate",
     "find_zone",
     "format_schedule_text",
+    "heat_source_schema",
     "number_field",
     "outdoor_schema",
     "parse_schedule_text",
@@ -1270,6 +1325,7 @@ __all__ = [
     "verify_schema",
     "weather_mode_selector",
     "zone_choices",
+    "zone_detail_schema",
     "zone_entity_ids",
     "zone_entries",
     "zone_schedule_text",

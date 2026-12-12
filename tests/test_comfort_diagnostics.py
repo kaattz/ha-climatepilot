@@ -172,6 +172,59 @@ def test_unknown_zone_reports_unknown_without_any_data() -> None:
     assert verdict.zone_id == "never_seen"
     assert verdict.samples == 0
     assert verdict.reason_codes == (cd.REASON_NO_DATA,)
+    assert verdict.compliance_ratio is None
+    assert verdict.as_dict()["compliance_ratio"] is None
+    assert verdict.as_dict()["compliance_pct"] is None
+
+
+def test_compliance_requires_elapsed_time_and_reaches_100_percent() -> None:
+    an = analyser()
+    an.note(LIVING, current=21.0, target=21.0, demanding=False, now=T0)
+    assert an.verdict(LIVING, T0).as_dict()["compliance_pct"] is None
+    an.note(LIVING, current=21.0, target=21.0, demanding=False, now=at(600))
+    result = an.verdict(LIVING, at(600))
+    assert result.compliance_ratio == 1.0
+    assert result.as_dict()["compliance_pct"] == 100.0
+
+
+def test_compliance_weights_time_in_band_not_sample_count() -> None:
+    an = analyser()
+    # Ten minutes in band, five too warm, fifteen too cool.
+    for seconds, temp in [(0, 21.0), (600, 22.0), (900, 19.5), (1800, 21.0)]:
+        an.note(LIVING, current=temp, target=21.0, demanding=True, now=at(seconds))
+    result = an.verdict(LIVING, at(1800))
+    assert result.compliance_ratio == 1 / 3
+    attrs = result.as_dict()
+    assert attrs["compliance_ratio"] == 0.3333
+    assert attrs["compliance_pct"] == 33.3
+    assert attrs["overheated_minutes"] == 5.0
+    assert attrs["underheated_minutes"] == 15.0
+
+
+def test_compliance_excludes_open_and_closed_dropouts() -> None:
+    an = analyser()
+    an.note(LIVING, current=21.0, target=21.0, demanding=False, now=T0)
+    an.note(LIVING, current=None, target=21.0, demanding=False, now=at(600))
+    an.note(LIVING, current=None, target=21.0, demanding=False, now=at(3000))
+    offline = an.verdict(LIVING, at(3000))
+    assert offline.verdict == COMFORT_UNKNOWN
+    assert offline.compliance_ratio == 1.0
+    an.note(LIVING, current=23.0, target=21.0, demanding=False, now=at(3600))
+    an.note(LIVING, current=23.0, target=21.0, demanding=False, now=at(5400))
+    result = an.verdict(LIVING, at(5400))
+    assert result.verdict == COMFORT_OVERHEATING
+    assert result.compliance_ratio == 0.25
+    assert result.as_dict()["compliance_pct"] == 25.0
+
+
+@pytest.mark.parametrize("demanding", [True, False])
+def test_below_band_never_counts_as_compliant_even_without_demand(demanding: bool) -> None:
+    an = analyser()
+    hold(an, LIVING, current=19.0, target=21.0, demanding=demanding, start=0, duration=3600)
+    result = an.verdict(LIVING, at(3600))
+    assert result.compliance_ratio == 0.0
+    assert result.as_dict()["compliance_pct"] == 0.0
+    assert result.as_dict()["underheated_minutes"] == (60.0 if demanding else 0.0)
 
 
 @pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])

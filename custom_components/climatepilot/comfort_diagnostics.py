@@ -8,10 +8,9 @@ What this answers
 -----------------
 
 "Which room is persistently too warm, which one never reaches target, and what
-should a human look at first?" The analyser is deliberately *not* a controller:
-it never influences arbitration or a device write. It only turns a stream of
-``(current, target, demanding)`` observations into a verdict plus an actionable
-advice code.
+should a human look at first?" This engine turns a stream of
+``(current, target, demanding)`` observations into a verdict and advice. The
+weather compensator can use the verdicts to adjust its supply target.
 
 Safety contract
 ---------------
@@ -142,9 +141,11 @@ class ComfortVerdict:
     samples: int
     reason_codes: tuple[str, ...]
     below_target_no_demand_seconds: float = 0.0
+    compliance_ratio: float | None = None
 
     def as_dict(self) -> dict[str, Any]:
         """Return a JSON-friendly export for entity attributes/diagnostics."""
+        ratio = self.compliance_ratio
         return {
             "zone_id": self.zone_id,
             "verdict": self.verdict,
@@ -154,6 +155,10 @@ class ComfortVerdict:
             "max_under": round(self.max_under, 3),
             "overheated_seconds": round(self.overheated_seconds, 1),
             "underheated_seconds": round(self.underheated_seconds, 1),
+            "overheated_minutes": round(self.overheated_seconds / 60.0, 1),
+            "underheated_minutes": round(self.underheated_seconds / 60.0, 1),
+            "compliance_ratio": None if ratio is None else round(ratio, 4),
+            "compliance_pct": None if ratio is None else round(ratio * 100.0, 1),
             "samples": self.samples,
             "reason_codes": list(self.reason_codes),
             #: Why "check the hydraulics" was advised: time spent below target
@@ -290,6 +295,7 @@ class ComfortAnalyser:
         below_no_demand_seconds = 0.0
         deviation_seconds = 0.0
         attributed_seconds = 0.0
+        in_band_seconds = 0.0
 
         over_run = 0.0
         under_run = 0.0
@@ -338,6 +344,7 @@ class ComfortAnalyser:
                 over_run = under_run = 0.0
                 over_run_start = under_run_start = None
             else:
+                in_band_seconds += duration
                 over_run = under_run = below_no_demand_run = 0.0
                 over_run_start = under_run_start = below_no_demand_run_start = None
 
@@ -348,6 +355,7 @@ class ComfortAnalyser:
         max_under = max((sample.target - sample.current for sample in window_samples), default=0.0)
         samples = len(window_samples)
         average = deviation_seconds / attributed_seconds if attributed_seconds > 0.0 else 0.0
+        compliance = in_band_seconds / attributed_seconds if attributed_seconds > 0.0 else None
 
         if samples == 0 or history.gap_open:
             # Either nothing trustworthy in the window, or the feed is currently
@@ -364,6 +372,7 @@ class ComfortAnalyser:
                 samples=samples,
                 reason_codes=(REASON_NO_DATA,),
                 below_target_no_demand_seconds=below_no_demand_seconds,
+                compliance_ratio=compliance,
             )
 
         if over_run >= self._overheat_dwell:
@@ -385,6 +394,7 @@ class ComfortAnalyser:
                 samples,
                 reasons,
                 below_no_demand_seconds,
+                compliance,
             )
 
         if under_run >= self._underheat_dwell:
@@ -400,6 +410,7 @@ class ComfortAnalyser:
                 samples,
                 [REASON_UNDERHEAT, REASON_DEMAND_PRESENT],
                 below_no_demand_seconds,
+                compliance,
             )
 
         if below_no_demand_run >= self._underheat_dwell:
@@ -418,6 +429,7 @@ class ComfortAnalyser:
                 samples,
                 [REASON_BELOW_TARGET_WITHOUT_DEMAND],
                 below_no_demand_seconds,
+                compliance,
             )
 
         return _verdict(
@@ -432,6 +444,7 @@ class ComfortAnalyser:
             samples,
             [],
             below_no_demand_seconds,
+            compliance,
         )
 
     def verdicts(self, now: datetime) -> dict[str, ComfortVerdict]:
@@ -617,7 +630,8 @@ def _verdict(
     under_seconds: float,
     samples: int,
     reasons: list[str],
-    below_no_demand_seconds: float = 0.0,
+    below_no_demand_seconds: float,
+    compliance_ratio: float | None,
 ) -> ComfortVerdict:
     return ComfortVerdict(
         zone_id=zone_id,
@@ -631,6 +645,7 @@ def _verdict(
         samples=samples,
         reason_codes=tuple(reasons),
         below_target_no_demand_seconds=below_no_demand_seconds,
+        compliance_ratio=compliance_ratio,
     )
 
 

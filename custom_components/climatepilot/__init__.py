@@ -42,6 +42,8 @@ from .const import (
 )
 from .coordinator import ClimatePilotCoordinator
 from .migration import migrate_entity_ids
+from .panel import async_setup_panel, async_unload_panel
+from .panel_settings import async_register_settings
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -112,6 +114,7 @@ def _first_coordinator(hass: HomeAssistant) -> ClimatePilotCoordinator | None:
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Set up the integration (no YAML configuration is supported)."""
+    async_register_settings(hass)
     return True
 
 
@@ -142,6 +145,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     await _async_register_services(hass)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    await async_setup_panel(hass)
 
     # No update listener here, deliberately.
     #
@@ -177,6 +181,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     if not _first_coordinator(hass):
         _async_remove_services(hass)
+        async_unload_panel(hass)
 
     return True
 

@@ -38,10 +38,15 @@ from .const import (
     CONF_OUTDOOR_TEMP_ENTITY,
     CONF_SYSTEM_NAME,
     CONF_WEATHER_CURVE,
+    CONF_WEATHER_FEEDBACK_ENABLED,
+    CONF_WEATHER_FEEDBACK_MAX_TRIM,
+    CONF_WEATHER_MODE,
     CONF_ZONE_ID,
     CONF_ZONES,
     CONTROL_MODE_OBSERVE,
     DEFAULT_NAME,
+    DEFAULT_WEATHER_FEEDBACK_ENABLED,
+    DEFAULT_WEATHER_FEEDBACK_MAX_TRIM,
     DOMAIN,
 )
 from .options_flow import (
@@ -53,6 +58,7 @@ from .options_flow import (
     control_mode_selector,
     curve_from_input,
     curve_schema,
+    default_weather_mode,
     default_zone_config,
     error_key_for_climate,
     outdoor_schema,
@@ -241,6 +247,9 @@ class ClimatePilotConfigFlow(ConfigFlow, domain=DOMAIN):
         """Create the entry, keeping the name in data and the rest in options."""
         name = str(self._config.get(CONF_SYSTEM_NAME) or DEFAULT_NAME)
         options = dict(self._config)
+        options.setdefault(CONF_WEATHER_MODE, default_weather_mode(options))
+        options.setdefault(CONF_WEATHER_FEEDBACK_ENABLED, DEFAULT_WEATHER_FEEDBACK_ENABLED)
+        options.setdefault(CONF_WEATHER_FEEDBACK_MAX_TRIM, DEFAULT_WEATHER_FEEDBACK_MAX_TRIM)
         # ``CONF_ZONES`` holds bare entity ids while the wizard runs; the entry
         # stores the full per-zone option blocks the coordinator parses.
         options[CONF_ZONES] = self._build_zones()

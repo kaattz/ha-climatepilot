@@ -1,8 +1,5 @@
-# ClimatePilot — Lovelace dashboard (V0.4)
-#
-# Sections layout, five groups: system overview, demand combinations,
-# combustion quality, external probes / delta-T (V0.3), and per-room
-# arbitration + comfort.
+# ClimatePilot 0.6.0 · Native Lovelace sections, no custom cards.
+# Decisions and controls first, rooms next, then the evidence behind them.
 #
 # HOW TO USE
 #   1. Entity ids below are stable and identical on every installation:
@@ -35,22 +32,48 @@
 #      are written out because the reference installation has two; a third room
 #      is the same block again with the room slug substituted.
 #
-# Read-only by design: the only writable controls are the mode selects, the
-# supply-temperature number and the two buttons. Everything else reports.
-
 title: 采暖总览
 views:
   - title: 采暖总览
     path: climatepilot
     icon: mdi:radiator
     type: sections
-    max_columns: 4
+    max_columns: 2
     sections:
+      - type: grid
+        cards:
+          - type: heading
+            heading: 实时决策与运行时间线
+            heading_style: title
+            icon: mdi:timeline-clock-outline
+          - type: markdown
+            grid_options:
+              columns: full
+            content: |-
+              {% set source = 'sensor.cp_heating_state' %}
+              ### {{ state_attr(source, 'summary') or '等待采暖评估' }}
+
+              {{ state_attr(source, 'supply_summary') or '等待天气补偿评估' }}
+
+              **客厅**　{{ state_attr('sensor.cp_living_room_effective_setpoint', 'summary') or '暂无反馈' }}
+
+              **主卧**　{{ state_attr('sensor.cp_master_bedroom_effective_setpoint', 'summary') or '暂无反馈' }}
+
+              ---
+
+              **最近动态**
+              {% set events = state_attr(source, 'recent_events') or [] %}
+              {% for event in events[:10] %}
+              `{{ event.at[11:16] }}`　{{ event.summary }}
+
+              {% else %}
+              暂无状态变化
+              {% endfor %}
+
       # ------------------------------------------------------------------
       # 1. System overview - what the coordinator decided this cycle
       # ------------------------------------------------------------------
       - type: grid
-        column_span: 2
         cards:
           - type: heading
             heading: 系统总览
@@ -62,6 +85,7 @@ views:
           # reason codes behind it.
           - type: tile
             entity: sensor.cp_heating_state
+            color: grey
             name: 采暖状态
 
           # The whole-home thermostat. It is a *summary* of every zone, not a
@@ -69,6 +93,7 @@ views:
           # under a room.
           - type: tile
             entity: climate.cp_system_thermostat
+            color: grey
             name: 全屋采暖总览
 
           # The heating season gate. Off = paused: the integration withdraws its
@@ -77,144 +102,232 @@ views:
           # flipping it cannot start real control by itself.
           - type: tile
             entity: switch.cp_heating_season
+            color: grey
             name: 采暖季
 
           # Control mode is the one writable system-level setting: observe
           # writes nothing, coordinate writes zone targets and the boiler.
           - type: tile
             entity: select.cp_control_mode
+            color: grey
             name: 控制模式
 
           # Zones with a *real* demand - a thermostat reporting "heating",
           # not merely sitting in heat mode.
           - type: tile
             entity: sensor.cp_active_zones
+            color: grey
             name: 需求分区数
 
-          # Weather-compensation result. In observe mode this is advice only,
-          # and the entity's `should_apply` attribute says whether it was
-          # written to the boiler.
+          - type: tile
+            entity: sensor.cp_outdoor_temperature
+            color: grey
+            name: 室外温度
+
           - type: tile
             entity: sensor.cp_suggested_supply_temp
+            color: grey
             name: 建议供水温度
 
           - type: tile
             entity: sensor.cp_supply_temperature
-            name: 实际供水温度
+            color: grey
+            name: 锅炉设定水温
 
           - type: tile
-            entity: sensor.cp_outdoor_temperature
-            name: 室外温度
+            entity: button.cp_reassess
+            color: grey
+            name: 立即重新评估
+          - type: tile
+            entity: number.cp_supply_temperature_override
+            color: grey
+            name: 手动设定水温
 
-      # ------------------------------------------------------------------
-      # 1b. Gas and degree-days (V0.5, optional - only if a meter is set)
-      #
-      #      These six entities exist only when a gas meter is configured in
-      #      the options, so this group is empty on an installation without
-      #      one. Delete the whole block in that case.
-      #
-      #      Read them as a METER, not as proof of savings. The meter is
-      #      whole-house: it also feeds hot water and the hob, so these
-      #      figures are not heating consumption, and `per degree-day` is a
-      #      figure to compare across months rather than a boiler efficiency.
-      #      Degree-days normalise for how cold the period was, which is what
-      #      makes two months with different weather comparable at all.
-      # ------------------------------------------------------------------
+      # Room 1 · 客厅
       - type: grid
-        column_span: 2
         cards:
           - type: heading
-            heading: 燃气与度日数
+            heading: 客厅地暖
             heading_style: title
-            icon: mdi:fire
+            icon: mdi:sofa
+          - type: markdown
+            grid_options:
+              columns: full
+            content: |-
+              {% set room = 'sensor.cp_living_room_comfort_verdict' %}
+              {% set pct = state_attr(room, 'compliance_pct') %}
+              {% set minutes = state_attr(room, 'overheated_minutes') %}
+              24 小时达标率 **{{ (pct | string ~ '%') if pct is number else '—' }}**　·　超温 **{{ minutes if minutes is number else '—' }}** 分钟
 
           - type: tile
-            entity: sensor.cp_gas_today
-            name: 今日用气量
+            entity: sensor.cp_living_room_effective_setpoint
+            color: grey
+            name: 有效目标
 
           - type: tile
-            entity: sensor.cp_gas_yesterday
-            name: 昨日用气量
+            entity: sensor.cp_living_room_zone_temperature
+            color: grey
+            name: 房间温度
 
           - type: tile
-            entity: sensor.cp_gas_this_month
-            name: 本月用气量
+            entity: sensor.cp_living_room_setpoint_source
+            color: grey
+            name: 目标来源
 
           - type: tile
-            entity: sensor.cp_degree_days_today
-            name: 今日度日数
+            entity: binary_sensor.cp_living_room_heat_request
+            color: orange
+            name: 正在要热
+
+          # Comfort verdict: ok / overheating / underheating / unknown. Reads
+          # "unknown" (not "ok") until the analyser has samples for the room.
+          - type: tile
+            entity: sensor.cp_living_room_comfort_verdict
+            color: grey
+            name: 舒适判定
+
+          # The actionable code behind the verdict. Attribute `reason_codes`
+          # lists what the engine saw; see docs/DEPLOYMENT.md 7.4 for how to act
+          # on each code.
+          - type: tile
+            entity: sensor.cp_living_room_comfort_advice
+            color: grey
+            name: 处置建议
 
           - type: tile
-            entity: sensor.cp_degree_days_this_month
-            name: 本月度日数
+            entity: binary_sensor.cp_living_room_overheating
+            color: grey
+            name: 持续过热
 
-          # The comparable figure across months. Its attributes carry
-          # `is_efficiency_measurement: false` and `scope: whole_house`.
           - type: tile
-            entity: sensor.cp_gas_per_degree_day
-            name: 每度日用气量（本月）
+            entity: binary_sensor.cp_living_room_underheating
+            color: grey
+            name: 持续欠温
 
-      # ------------------------------------------------------------------
-      # 2. Demand combinations - which rooms ask for heat together
-      # ------------------------------------------------------------------
+          - type: tile
+            entity: binary_sensor.cp_living_room_manual_override
+            color: grey
+            name: 手动覆盖中
+
+          - type: tile
+            entity: sensor.cp_living_room_override_remaining
+            color: grey
+            name: 覆盖剩余
+
+          - type: tile
+            entity: select.cp_living_room_zone_mode
+            color: grey
+            name: 房间模式
+
+          - type: tile
+            entity: switch.cp_living_room_auxiliary_load
+            color: grey
+            name: 可作辅助负载
+
+          - type: tile
+            entity: button.cp_living_room_resume_auto
+            color: grey
+            name: 恢复自动
+
+          - type: tile
+            entity: climate.livingroom_floorheating
+            color: grey
+            name: 客厅温控器
+            tap_action:
+              action: more-info
+
+      # Room 2 · 主卧
       - type: grid
-        column_span: 2
         cards:
           - type: heading
-            heading: 需求组合
+            heading: 主卧地暖
             heading_style: title
-            icon: mdi:call-merge
+            icon: mdi:bed
+          - type: markdown
+            grid_options:
+              columns: full
+            content: |-
+              {% set room = 'sensor.cp_master_bedroom_comfort_verdict' %}
+              {% set pct = state_attr(room, 'compliance_pct') %}
+              {% set minutes = state_attr(room, 'overheated_minutes') %}
+              24 小时达标率 **{{ (pct | string ~ '%') if pct is number else '—' }}**　·　超温 **{{ minutes if minutes is number else '—' }}** 分钟
 
-          # The pair/group that accounts for most of the window's heating
-          # time, e.g. "living_room+master_bedroom". `none` means no zone asked
-          # for heat at all - a measurement, not a missing value.
           - type: tile
-            entity: sensor.cp_dominant_zone_combination
-            name: 主导组合
+            entity: sensor.cp_master_bedroom_effective_setpoint
+            color: grey
+            name: 有效目标
 
           - type: tile
-            entity: sensor.cp_combinations_24h
-            name: 组合种类数
+            entity: sensor.cp_master_bedroom_zone_temperature
+            color: grey
+            name: 房间温度
 
-          # State is accumulated demand time (seconds); the full breakdown
-          # per combination sits in its attributes.
           - type: tile
-            entity: sensor.cp_zone_combination_count
-            name: 有需求总时长
+            entity: sensor.cp_master_bedroom_setpoint_source
+            color: grey
+            name: 目标来源
 
-          # Attribute view: the whole CombinationReport, including the share
-          # each combination held and whether any of them is dominant enough
-          # to be called a pattern.
-          - type: entities
-            title: 组合明细
-            show_header_toggle: false
-            entities:
-              - type: attribute
-                entity: sensor.cp_zone_combination_count
-                attribute: dominant_share
-                name: 主导组合占比
-              - type: attribute
-                entity: sensor.cp_zone_combination_count
-                attribute: has_dominant_mode
-                name: 是否构成稳定模式
-              - type: attribute
-                entity: sensor.cp_zone_combination_count
-                attribute: current_key
-                name: 当前组合
-              - type: attribute
-                entity: sensor.cp_zone_combination_count
-                attribute: total_demand_minutes
-                name: 有需求总时长 (分钟)
-              - type: attribute
-                entity: sensor.cp_dominant_zone_combination
-                attribute: dominant_threshold
-                name: 主导判定阈值
+          - type: tile
+            entity: binary_sensor.cp_master_bedroom_heat_request
+            color: orange
+            name: 正在要热
+
+          - type: tile
+            entity: sensor.cp_master_bedroom_comfort_verdict
+            color: grey
+            name: 舒适判定
+
+          - type: tile
+            entity: sensor.cp_master_bedroom_comfort_advice
+            color: grey
+            name: 处置建议
+
+          - type: tile
+            entity: binary_sensor.cp_master_bedroom_overheating
+            color: grey
+            name: 持续过热
+
+          - type: tile
+            entity: binary_sensor.cp_master_bedroom_underheating
+            color: grey
+            name: 持续欠温
+
+          - type: tile
+            entity: binary_sensor.cp_master_bedroom_manual_override
+            color: grey
+            name: 手动覆盖中
+
+          - type: tile
+            entity: sensor.cp_master_bedroom_override_remaining
+            color: grey
+            name: 覆盖剩余
+
+          - type: tile
+            entity: select.cp_master_bedroom_zone_mode
+            color: grey
+            name: 房间模式
+
+          - type: tile
+            entity: switch.cp_master_bedroom_auxiliary_load
+            color: grey
+            name: 可作辅助负载
+
+          - type: tile
+            entity: button.cp_master_bedroom_resume_auto
+            color: grey
+            name: 恢复自动
+
+          - type: tile
+            entity: climate.master_bedroom_floorheating
+            color: grey
+            name: 主卧温控器
+            tap_action:
+              action: more-info
 
       # ------------------------------------------------------------------
       # 3. Combustion quality - what the boiler did with those demands
       # ------------------------------------------------------------------
       - type: grid
-        column_span: 2
         cards:
           - type: heading
             heading: 燃烧质量
@@ -226,10 +339,12 @@ views:
           # cannot make the floor heating look like short cycling.
           - type: tile
             entity: sensor.cp_cycling_quality
+            color: grey
             name: 采暖燃烧质量
 
           - type: tile
             entity: sensor.cp_burner_starts_24h
+            color: grey
             name: 24 小时点火次数
 
           # Ignitions with no zone demanding heat: the signal that the boiler
@@ -238,19 +353,43 @@ views:
           # trustworthy - "blind" is not "zero".
           - type: tile
             entity: sensor.cp_unexplained_burns_24h
+            color: grey
             name: 无需求点火 (24h)
 
           - type: tile
             entity: sensor.cp_last_burn_duration
+            color: grey
             name: 最近燃烧时长
 
           - type: tile
             entity: binary_sensor.cp_short_cycle_alert
+            color: grey
             name: 短循环告警
 
           - type: tile
             entity: binary_sensor.cp_degraded
+            color: grey
             name: 受限运行
+
+          - type: markdown
+            grid_options:
+              columns: full
+            content: |-
+              {% set sensor_id = 'sensor.cp_cycling_quality' %}
+              {% set runtime = state_attr(sensor_id, 'heating_runtime_minutes_24h') %}
+              {% set avg = state_attr(sensor_id, 'average_heating_burn_seconds') %}
+              {% set bins = state_attr(sensor_id, 'histogram_heating') %}
+              **近 24 小时**　采暖 {{ runtime if runtime is number else '—' }} 分钟 · 平均每次 {{ ((avg / 60) | round(1)) if avg is number else '—' }} 分钟
+
+              {% if bins is mapping %}
+              | 单次时长 | 次数 | 单次时长 | 次数 |
+              | :--- | ---: | :--- | ---: |
+              | 0–5 分钟 | {{ bins.get('0-5m', '—') }} | 20–40 分钟 | {{ bins.get('20-40m', '—') }} |
+              | 5–10 分钟 | {{ bins.get('5-10m', '—') }} | 40–60 分钟 | {{ bins.get('40-60m', '—') }} |
+              | 10–20 分钟 | {{ bins.get('10-20m', '—') }} | ≥60 分钟 | {{ bins.get('60m+', '—') }} |
+              {% else %}
+              暂无燃烧时长分布
+              {% endif %}
 
           - type: entities
             title: 分级依据
@@ -274,6 +413,127 @@ views:
                 name: 当前是否有需求
 
       # ------------------------------------------------------------------
+      # 1b. Gas and degree-days (V0.5, optional - only if a meter is set)
+      #
+      #      These six entities exist only when a gas meter is configured in
+      #      the options, so this group is empty on an installation without
+      #      one. Delete the whole block in that case.
+      #
+      #      Read them as a METER, not as proof of savings. The meter is
+      #      whole-house: it also feeds hot water and the hob, so these
+      #      figures are not heating consumption, and `per degree-day` is a
+      #      figure to compare across months rather than a boiler efficiency.
+      #      Degree-days normalise for how cold the period was, which is what
+      #      makes two months with different weather comparable at all.
+      # ------------------------------------------------------------------
+      - type: grid
+        cards:
+          - type: heading
+            heading: 燃气与度日数
+            heading_style: title
+            icon: mdi:fire
+
+          - type: markdown
+            grid_options:
+              columns: full
+            content: |-
+              {% set coverage = state_attr('sensor.cp_degree_days_today', 'coverage') %}
+              {% set trusted = state_attr('sensor.cp_degree_days_today', 'trusted') %}
+              今日室外温度覆盖率 **{{ ((coverage * 100) | round(1) | string ~ '%') if coverage is number else '—' }}** · {{ '数据可信' if trusted is true else '采样不足' if trusted is false else '暂无数据' }}
+
+              全屋燃气表包含生活热水与做饭用气，不能直接据此判断采暖节气量。
+
+          - type: tile
+            entity: sensor.cp_gas_today
+            color: grey
+            name: 今日用气量
+
+          - type: tile
+            entity: sensor.cp_gas_yesterday
+            color: grey
+            name: 昨日用气量
+
+          - type: tile
+            entity: sensor.cp_gas_this_month
+            color: grey
+            name: 本月用气量
+
+          - type: tile
+            entity: sensor.cp_degree_days_today
+            color: grey
+            name: 今日度日数
+
+          - type: tile
+            entity: sensor.cp_degree_days_this_month
+            color: grey
+            name: 本月度日数
+
+          # The comparable figure across months. Its attributes carry
+          # `is_efficiency_measurement: false` and `scope: whole_house`.
+          - type: tile
+            entity: sensor.cp_gas_per_degree_day
+            color: grey
+            name: 每度日用气量（本月）
+
+      # ------------------------------------------------------------------
+      # 2. Demand combinations - which rooms ask for heat together
+      # ------------------------------------------------------------------
+      - type: grid
+        cards:
+          - type: heading
+            heading: 需求组合
+            heading_style: title
+            icon: mdi:call-merge
+
+          # The pair/group that accounts for most of the window's heating
+          # time, e.g. "living_room+master_bedroom". `none` means no zone asked
+          # for heat at all - a measurement, not a missing value.
+          - type: tile
+            entity: sensor.cp_dominant_zone_combination
+            color: grey
+            name: 主导组合
+
+          - type: tile
+            entity: sensor.cp_zone_combination_count
+            color: grey
+            name: 组合种类数
+
+          # State is accumulated demand time (seconds); the full breakdown
+          # per combination sits in its attributes.
+          - type: tile
+            entity: sensor.cp_combinations_24h
+            color: grey
+            name: 有需求总时长
+
+          # Attribute view: the whole CombinationReport, including the share
+          # each combination held and whether any of them is dominant enough
+          # to be called a pattern.
+          - type: entities
+            title: 组合明细
+            show_header_toggle: false
+            entities:
+              - type: attribute
+                entity: sensor.cp_combinations_24h
+                attribute: dominant_share
+                name: 主导组合占比
+              - type: attribute
+                entity: sensor.cp_combinations_24h
+                attribute: has_dominant_mode
+                name: 是否构成稳定模式
+              - type: attribute
+                entity: sensor.cp_combinations_24h
+                attribute: current_key
+                name: 当前组合
+              - type: attribute
+                entity: sensor.cp_combinations_24h
+                attribute: total_demand_minutes
+                name: 有需求总时长 (分钟)
+              - type: attribute
+                entity: sensor.cp_dominant_zone_combination
+                attribute: dominant_threshold
+                name: 主导判定阈值
+
+      # ------------------------------------------------------------------
       # 4. External probes and delta-T (V0.3)
       #
       # Optional equipment: these cards stay empty until strap-on probes are
@@ -286,7 +546,6 @@ views:
       # `is_power_measurement: false` in its attributes to say so.
       # ------------------------------------------------------------------
       - type: grid
-        column_span: 2
         cards:
           - type: heading
             heading: 探头与供回水温差
@@ -297,28 +556,33 @@ views:
           # stale, frozen, or the DS18B20 85 °C sentinel value).
           - type: tile
             entity: sensor.cp_return_temperature
+            color: grey
             name: 回水温度 (外贴)
 
           # Supply - return. Indirect flow/condensing indicator, never power.
           - type: tile
             entity: sensor.cp_delta_t
+            color: grey
             name: 供回水温差 ΔT
 
           # Worst of the two probe qualities: valid / stale / implausible /
           # frozen / unavailable.
           - type: tile
             entity: sensor.cp_delta_t_quality
+            color: grey
             name: 探头质量
 
           # A configured probe that became unusable. Off when nothing is
           # fitted - an absent probe is not a fault.
           - type: tile
             entity: binary_sensor.cp_probe_fault
+            color: grey
             name: 探头故障
 
           # Indirect condensing indicator from the return temperature.
           - type: tile
             entity: sensor.cp_condensing_regime
+            color: grey
             name: 冷凝工况
 
           # Hydraulic signal from the settled ΔT: low ΔT usually means excessive
@@ -326,11 +590,13 @@ views:
           # Both are flow signals, not "efficiency scores".
           - type: tile
             entity: sensor.cp_hydraulic_verdict
+            color: grey
             name: 水力判定
 
           # Advisory only - the weather curve is never changed automatically.
           - type: tile
             entity: sensor.cp_curve_calibration_advice
+            color: grey
             name: 曲线校准建议
 
           - type: entities
@@ -381,174 +647,3 @@ views:
                 entity: binary_sensor.cp_probe_fault
                 attribute: affects_heating
                 name: 是否影响采暖 (恒为 false)
-
-      # ------------------------------------------------------------------
-      # 5. Per room - arbitration first, then comfort
-      # ------------------------------------------------------------------
-      - type: grid
-        column_span: 4
-        cards:
-          - type: heading
-            heading: 每个房间
-            heading_style: title
-            icon: mdi:floor-plan
-
-          # ---- Room 1: 客厅地暖 ------------------------------------------
-          - type: heading
-            heading: 客厅地暖
-            heading_style: subtitle
-            icon: mdi:sofa
-
-          # The single arbitrated target. Its attributes explain it: base
-          # value, winning source, adjustment delta, clamp, reason codes.
-          - type: tile
-            entity: sensor.cp_living_room_effective_setpoint
-            name: 有效目标
-            features:
-              - type: target-temperature
-                entity: climate.livingroom_floorheating
-
-          - type: tile
-            entity: sensor.cp_living_room_setpoint_source
-            name: 目标来源
-
-          - type: tile
-            entity: sensor.cp_living_room_zone_temperature
-            name: 房间温度
-
-          - type: tile
-            entity: binary_sensor.cp_living_room_heat_request
-            name: 正在要热
-
-          # Comfort verdict: ok / overheating / underheating / unknown. Reads
-          # "unknown" (not "ok") until the analyser has samples for the room.
-          - type: tile
-            entity: sensor.cp_living_room_comfort_verdict
-            name: 舒适判定
-
-          # The actionable code behind the verdict. Attribute `reason_codes`
-          # lists what the engine saw; see docs/DEPLOYMENT.md 7.4 for how to act
-          # on each code.
-          - type: tile
-            entity: sensor.cp_living_room_comfort_advice
-            name: 处置建议
-
-          - type: tile
-            entity: binary_sensor.cp_living_room_overheating
-            name: 持续过热
-
-          - type: tile
-            entity: binary_sensor.cp_living_room_underheating
-            name: 持续欠温
-
-          - type: tile
-            entity: binary_sensor.cp_living_room_manual_override
-            name: 手动覆盖中
-
-          - type: tile
-            entity: sensor.cp_living_room_override_remaining
-            name: 覆盖剩余
-
-          - type: tile
-            entity: select.cp_living_room_zone_mode
-            name: 房间模式
-
-          - type: tile
-            entity: switch.cp_living_room_auxiliary_load
-            name: 可作辅助负载
-
-          - type: tile
-            entity: button.cp_living_room_resume_auto
-            name: 恢复自动
-
-          # ---- Room 2: 主卧地暖 ------------------------------------------
-          # Same cards as room 1. Duplicate this block per extra room and
-          # substitute that room's zone_id in place of `master_bedroom`. The
-          # zone_id is the one used in the config flow; entity ids do not depend
-          # on the room's display name.
-          - type: heading
-            heading: 主卧地暖
-            heading_style: subtitle
-            icon: mdi:bed
-
-          - type: tile
-            entity: sensor.cp_master_bedroom_effective_setpoint
-            name: 有效目标
-            features:
-              - type: target-temperature
-                entity: climate.master_bedroom_floorheating
-
-          - type: tile
-            entity: sensor.cp_master_bedroom_setpoint_source
-            name: 目标来源
-
-          - type: tile
-            entity: sensor.cp_master_bedroom_zone_temperature
-            name: 房间温度
-
-          - type: tile
-            entity: binary_sensor.cp_master_bedroom_heat_request
-            name: 正在要热
-
-          - type: tile
-            entity: sensor.cp_master_bedroom_comfort_verdict
-            name: 舒适判定
-
-          - type: tile
-            entity: sensor.cp_master_bedroom_comfort_advice
-            name: 处置建议
-
-          - type: tile
-            entity: binary_sensor.cp_master_bedroom_overheating
-            name: 持续过热
-
-          - type: tile
-            entity: binary_sensor.cp_master_bedroom_underheating
-            name: 持续欠温
-
-          - type: tile
-            entity: binary_sensor.cp_master_bedroom_manual_override
-            name: 手动覆盖中
-
-          - type: tile
-            entity: sensor.cp_master_bedroom_override_remaining
-            name: 覆盖剩余
-
-          - type: tile
-            entity: select.cp_master_bedroom_zone_mode
-            name: 房间模式
-
-          - type: tile
-            entity: switch.cp_master_bedroom_auxiliary_load
-            name: 可作辅助负载
-
-          - type: tile
-            entity: button.cp_master_bedroom_resume_auto
-            name: 恢复自动
-
-          # ---- Cross-room actions ----------------------------------------
-          - type: heading
-            heading: 全局操作
-            heading_style: subtitle
-            icon: mdi:cog
-
-          - type: tile
-            entity: button.cp_reassess
-            name: 立即重新评估
-
-          - type: tile
-            entity: number.cp_supply_temperature_override
-            name: 手动设定供水温度
-
-          # A plain-language summary for the person who does not want to read
-          # six attributes. Jinja is resolved by the frontend on every state
-          # change, so it always matches the tiles above.
-          - type: markdown
-            text_only: true
-            content: >-
-              **{{ states('sensor.cp_heating_state') }}**
-              ｜需求 {{ states('sensor.cp_active_zones') }} 个分区
-              ｜主导组合 {{ states('sensor.cp_dominant_zone_combination') }}
-              占比 {{ state_attr('sensor.cp_dominant_zone_combination', 'dominant_share') }}
-              ｜采暖燃烧 {{ states('sensor.cp_cycling_quality') }}
-              ｜无需求点火 {{ states('sensor.cp_unexplained_burns_24h') }}

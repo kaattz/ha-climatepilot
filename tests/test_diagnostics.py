@@ -10,6 +10,7 @@ redacted.
 from __future__ import annotations
 
 import sys
+from collections import deque
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -80,6 +81,7 @@ def make_coordinator(**overrides) -> SimpleNamespace:
         boiler_entity="climate.rinnai_heating_control",
         outdoor_entity="sensor.heweather_outside_temperature",
         heat_state=FSM_HEATING,
+        timeline=deque(maxlen=30),
         zones={"living_room": zone},
         zone_schedule=lambda zone_id: Schedule(slots=(ScheduleSlot(at=time(6, 0), setpoint=22.0),)),
         setpoint_source=lambda zone_id: "schedule",
@@ -166,6 +168,14 @@ async def test_diagnostics_include_the_decision_context():
     assert payload["zones"]["living_room"]["reason_codes"] == ["schedule_transition"]
     assert payload["diagnostics"]["burner"]["starts_24h"] == 4
     assert "living_room" in payload["schedules"]
+
+
+@pytest.mark.asyncio
+async def test_diagnostics_include_full_timeline_in_chronological_order():
+    events = [{"at": T0.isoformat(), "summary": f"事件 {index}"} for index in range(30)]
+    coordinator = make_coordinator(timeline=deque(events, maxlen=30))
+    payload = await async_get_config_entry_diagnostics(make_hass(coordinator), make_entry())
+    assert payload["timeline"] == events
 
 
 @pytest.mark.asyncio

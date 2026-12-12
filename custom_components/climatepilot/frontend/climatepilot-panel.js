@@ -1,0 +1,1290 @@
+// ClimatePilot sidebar. HA owns authentication, state subscriptions and entity controls.
+const css = `
+  :host {
+    --canvas: var(--primary-background-color, var(--base-canvas, #F4F6F9));
+    --surface: var(--card-background-color, var(--paper-card-background-color, var(--base-card, #FFFFFF)));
+    --line: var(--divider-color, var(--base-line, #E5EAF0));
+    --ink: var(--primary-text-color, var(--base-ink, #18202A));
+    --muted: var(--secondary-text-color, var(--base-muted, #5D6978));
+    --time: var(--secondary-text-color, var(--base-time, #8C97A6));
+    --icon: var(--secondary-text-color, var(--base-muted, #526071));
+    --soft: color-mix(in srgb, var(--ink) 6%, var(--surface));
+    --strip: color-mix(in srgb, var(--ink) 3%, var(--surface));
+    --outline: color-mix(in srgb, var(--ink) 24%, var(--surface));
+    --amber: #D96B16; --hot: #C2590E; --warm: #FFF3E8; --edge: #F8DCBF;
+    --jade: #1D8F60; --ok: #177850; --mint: #EAF7F1;
+    /* HA can mount this element in an auto-height custom panel. */
+    display: block; height: 100vh; height: 100dvh; max-height: 100%; overflow: auto; color-scheme: light;
+    background: var(--canvas); color: var(--ink); font: 13px/1.4 system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-variant-numeric: tabular-nums; container: pilot / inline-size;
+  }
+  :host([dark]) {
+    color-scheme: dark;
+    --base-canvas: #232831; --base-card: #2E3541; --base-line: #454E5C;
+    --base-ink: #EEF2F7; --base-muted: #BBC5D2; --base-time: #A7B3C2;
+    --amber: #F69B52; --hot: #FFB677; --warm: #482F20; --edge: #865334;
+    --jade: #4AC28F; --ok: #78DCAE; --mint: #163E31;
+  }
+  * { box-sizing: border-box; min-width: 0 }
+  h1,h2,h3,p { margin: 0; overflow-wrap: anywhere }
+  h1 { font-size: 17px }
+  h2 { font-size: 15px; line-height: 1.4 }
+  h3 { font-size: 13px }
+  button,summary { font: inherit; color: inherit; cursor: pointer; -webkit-tap-highlight-color: transparent }
+  button { border: none; background: none; padding: 0; text-align: start }
+  button:disabled { cursor: default }
+  button:focus-visible,summary:focus-visible,.timeline:focus-visible { outline: 2px solid var(--icon); outline-offset: 2px }
+  svg { display: block; width: 16px; height: 16px; flex: none }
+  header { position: sticky; top: 0; z-index: 1; background: var(--surface); border-bottom: 1px solid var(--line) }
+  .bar,main { width: min(100%, 1216px); margin-inline: auto; padding-inline: 16px }
+  .bar,.row,.headline,.zone,.stats,.event { display: flex; align-items: center; gap: 9px }
+  .bar { height: 46px }
+  #menu { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 50%; color: var(--icon); margin-left: -10px }
+  .bar > svg { color: var(--amber); width: 20px; height: 20px }
+  main { padding-block: 10px; display: grid; gap: 10px }
+  .top,.rooms,.metrics,.tiles { display: grid; gap: 10px }
+  .top { grid-template-columns: minmax(0, 43fr) minmax(0, 56fr) }
+  .rooms { grid-template-columns: repeat(auto-fit,minmax(min(100%,304px),1fr)) }
+  .metrics { grid-template-columns: repeat(2,minmax(0,1fr)) }
+  .card { padding: 12px 14px; border: 1px solid var(--line); background: var(--surface);
+    border-radius: 18px; box-shadow: 0 2px 9px #18202A03 }
+  .tile,.icon,.badge,.stats { background: var(--surface) }
+  .icon { flex: none; display: grid; place-items: center; height: 26px; width: 26px;
+    color: var(--icon); background: var(--soft); border-radius: 50% }
+  .icon.good { background: var(--mint); color: var(--jade) }
+  .icon.fire,.active .icon { background: var(--warm); color: var(--amber) }
+  .headline { margin: 7px 0; align-items: center }
+  .headline .icon { height: 32px; width: 32px }
+  .headline svg { width: 18px; height: 18px }
+  .headline h3 { font-size: 16px; line-height: 1.35 }
+  .supply { display: block; margin-top: 2px; color: var(--muted); font-size: 12px; line-height: 1.4; overflow-wrap: anywhere }
+  .supply b,.zone strong,.stats b { color: var(--ink) }
+  .zone { width: 100%; min-height: 25px; padding: 2px; border-radius: 8px; overflow-wrap: anywhere }
+  .zone strong { min-width: 16%; max-width: 33%; font-size: 13px }
+  .zone small { color: var(--muted); flex: 1; font-size: 12px }
+  .badge { display: inline-flex; align-items:center; flex: none; font-size: 12px; font-weight: 600;
+    padding: 2px 9px; gap: 5px; border-radius: 100px; background: var(--soft); color: var(--muted) }
+  .badge::before { content: ""; border-radius: 50%; width: 6px; height: 6px; background: currentColor }
+  .badge.heat { color: var(--hot); background: var(--warm) }
+  .badge.ok { color: var(--ok); background: var(--mint) }
+  .history { border-top: 1px solid var(--line); margin-top: 7px; padding-top: 6px; color: var(--muted) }
+  .timeline { margin-top: 3px; max-height: 40px; overflow: auto; padding-left: 3px; scrollbar-width: thin }
+  .event { position: relative; min-height: 20px; font-size: 12px; overflow-wrap: anywhere }
+  .event:first-child { color: var(--ink) }
+  .event time { color: var(--time); font: 12px/1.4 ui-monospace,Consolas,monospace; flex: none; margin-left: 14px }
+  .event::before { content: ""; position: absolute; left: 0; top: calc(50% - 4px); background: var(--outline);
+    width: 8px; height: 8px; border-radius: 50%; box-shadow: 0 0 0 2px var(--surface); z-index: 1 }
+  .event.ignition::before { background: var(--amber) }
+  .event:not(:last-child)::after { content: ""; position: absolute; left: 3px; height: 100%; top: 50%; width: 2px; background: var(--line) }
+  .overview { display: flex; flex-direction: column }
+  .tiles { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px }
+  .overview .tiles { grid-template-columns: repeat(4,minmax(0,1fr)); flex: 1; margin-top: 8px; gap: 8px }
+  .tile { display: flex; align-items: center; width: 100%; gap: 8px; border: 1px solid var(--line);
+    border-radius: 14px; padding: 6px 10px; line-height: 1.2; overflow-wrap: anywhere }
+  .overview .tile { min-height: 57px; padding: 8px }
+  .tile small { display:block; color: var(--muted); font-size: 12px; margin-bottom: 2px }
+  .tile b { font-size: 16px; font-weight: 650; white-space: nowrap }
+  .supply b,.probes b { white-space: nowrap }
+  .tile.active { border-color: var(--edge); background: linear-gradient(135deg, color-mix(in srgb, var(--warm) 45%, var(--surface)), var(--surface)) }
+  .tile.active b,.stats .minutes.hot { color: var(--hot) }
+  .stats { width: 100%; margin: 6px 0; background: var(--strip); border: 1px solid var(--line); border-radius: 12px;
+    min-height: 26px; padding: 4px; font-size: 12px; color: var(--muted); justify-content: center; flex-wrap: wrap; gap: 3px 8px }
+  .stats span + span::before { content: "·"; margin-right: 8px; color: var(--time) }
+  .stats b { font-size: 13px; margin-left: 4px }
+  .stats .minutes { color: var(--muted) }
+  .empty { color: var(--muted); padding-block: 4px }
+  details.card { padding-block: 8px }
+  details summary { font-size: 13px; font-weight: 650 }
+  .metrics { margin-top: 16px; gap: 10px 32px }
+  .metrics button { display: flex; justify-content: space-between; gap: 10px; width: 100%; padding-block: 10px; border-bottom: 1px solid var(--line) }
+  .metrics span,.metrics p { color: var(--muted); font-size: 12px }
+  .metrics b { text-align: end; overflow-wrap: anywhere }
+  .bins { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-block: 10px }
+  .bins span { white-space: nowrap }
+  @media (hover:hover) {
+    .tile:enabled:hover { border-color: var(--time) }
+    #menu:hover,.zone:enabled:hover,.metrics button:enabled:hover { background: var(--soft) }
+  }
+  @media (max-height: 799px) {
+    @container pilot (min-width: 991px) {
+      .bar { height: 42px }
+      main:not(.settings),.rooms,.top { gap: 6px }
+      main:not(.settings) { padding-block: 6px }
+      .top .card,.room { padding-block: 8px }
+      .history { display: flex; gap: 10px; margin-top: 5px; padding-top: 5px }
+      .history h3 { flex: none }
+      .timeline { flex: 1; margin-top: 0 }
+      .room .tile { padding-block: 4px }
+      .stats { margin-block: 4px; padding-block: 2px }
+      details.card { padding-block: 6px }
+    }
+  }
+  @container pilot (max-width: 1100px) {
+    .overview .tile { padding: 6px; gap: 5px }
+    .overview .icon { width: 22px; height: 22px }
+    .overview .tiles { gap: 6px }
+    .card { padding-inline: 10px }
+  }
+  @container pilot (max-width: 990px) {
+    .overview .tiles { grid-template-columns: repeat(2,minmax(0,1fr)) }
+    .overview .tile { min-height: 48px }
+  }
+  @container pilot (max-width: 870px) {
+    .top,.metrics { grid-template-columns: minmax(0,1fr) }
+    .bar,main { padding-inline: 10px }
+    .zone { min-height: 32px }
+    .timeline { max-height: 65px }
+    .overview .tile { padding: 8px; gap: 8px }
+    .overview .icon { width: 26px; height: 26px }
+    .stats { min-height: 32px }
+  }
+  @container pilot (max-width: 490px) {
+    .tile { padding: 7px; gap: 6px }
+    .zone { gap: 6px }
+    .badge { padding-inline: 7px }
+    .stats { gap: 3px 6px }
+    .stats span + span::before { margin-right: 6px }
+    .event { gap: 6px }
+  }
+  @container pilot (max-width: 355px) {
+    .tile .icon { display: none }
+    .zone { flex-wrap: wrap }
+  }
+`;
+
+
+const paths = {
+  menu: "M2 5h20M2 12h20M2 19h20",
+  radiator: "M7 5c-1-1 1-2 0-3m5 3c-1-1 1-2 0-3m5 3c-1-1 1-2 0-3M5 8h14q2 0 2 2v9q0 2-2 2H5q-2 0-2-2v-9q0-2 2-2Zm3 0v13m4-13v13m4-13v13",
+  thermometer: "M9.5 14V5a2.5 2.5 0 0 1 5 0v9a4.5 4.5 0 1 1-5 0ZM12 10v7",
+  calendar: "M6 5h12q2 0 2 2v12q0 2-2 2H6q-2 0-2-2V7q0-2 2-2ZM8 3v4m8-4v4M4 10h16",
+  sliders: "M4 7h3m4 0h9M4 12h10m4 0h2M4 17h5m4 0h7M7 7a2 2 0 1 0 4 0 2 2 0 1 0-4 0m7 5a2 2 0 1 0 4 0 2 2 0 1 0-4 0m-5 5a2 2 0 1 0 4 0 2 2 0 1 0-4 0",
+  layers: "M3 8l9-5 9 5-9 5zM3 12l9 5 9-5M3 16l9 5 9-5",
+  water: "M12 3Q6 10 6 14a6 6 0 0 0 12 0q0-4-6-11Z",
+  flame: "M12 3c1 6-5 7-5 12a5 5 0 0 0 10 0c0-2-1-4-2-5l-2 2c1-3 1-6-1-9Z",
+  fire: "M12 1C14 10 5 9 5 16a7 7 0 0 0 14 0q0-4-3-8 0 3-2 4 2-6-2-11ZM9 16l2-3q0 2 2 2l1-2q3 6-2 6a3 3 0 0 1-3-3Z",
+  check: "M5 12l5 5 9-10",
+  sofa: "M4 11V8q0-2 2-2h12q2 0 2 2v3M3 11h18v6q0 1-1 1H4q-1 0-1-1zM6 18v2m12-2v2",
+  bed: "M3 19V9q0-2 2-2h14q2 0 2 2v10M3 14h18M6 14v-4h4v4m4 0v-4h4v4",
+  room: "M3 11l9-8 9 8M5 10v10h14V10M10 20v-6h4v6",
+};
+function svg(name) {
+  const style = name === "fire" ? 'fill="currentColor" fill-rule="evenodd"' :
+    'fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"';
+  return `<svg viewBox="0 0 24 24" aria-hidden="true" ${style}><path d="${paths[name]}"/></svg>`;
+}
+const icon = (name, tone = "") => `<span class="icon ${tone}">${svg(name)}</span>`;
+const esc = value => String(value ?? "").replace(/[&<>"']/g, ch =>
+  ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"})[ch]);
+const num = v => (typeof v === "number" || (typeof v === "string" && v.trim())) &&
+  Number.isFinite(Number(v)) ? Number(v) : null;
+function format(value, unit = "", digits) {
+  const n = num(value);
+  return n === null ? "—" : (digits === undefined ? String(n) : n.toFixed(digits)) + unit;
+}
+const temp = (value, digits = 1) => format(value, "°C", digits);
+const names = {
+  heating: "采暖中", idle: "无需求", prepare: "准备中", satisfied: "已满足", degraded: "受限",
+  coordinate: "协调", observe: "观察", paused: "暂停", on: "开启", off: "关闭",
+  schedule: "日程", manual: "手动", fixed_mode: "固定模式", cold_adjustment: "寒潮修正",
+  aux_load: "辅助负载", fallback: "基础设定", ok: "舒适", overheating: "过热", underheating: "欠温",
+};
+const label = key => Object.hasOwn(names, key) ? names[key] : "—";
+
+function entity(states, id) {
+  const item = states[id];
+  const valid = item?.state && !["unknown", "unavailable"].includes(item.state);
+  return {
+    state: valid ? item.state : null,
+    attrs: valid ? item.attributes ?? {} : {},
+    link: item ? `data-entity="${esc(id)}"` : "disabled",
+  };
+}
+function tile(item, name, symbol, value, tone = "") {
+  return `<button class="tile ${tone === "active" ? "active" : ""}" ${item.link}>
+    ${icon(symbol, tone === "good" ? "good" : "")}
+    <span><small>${name}</small><b>${esc(value)}</b></span></button>`;
+}
+
+// HA can still have earlier wording in sensor attributes and timeline entries.
+const demandText = value => String(value ?? "").replaceAll("正在要热", "请求供暖").replaceAll("未要热", "暂无请求");
+
+function roomSymbol(title) {
+  return /卧|bedroom/i.test(title) ? "bed" : /客厅|living/i.test(title) ? "sofa" : "room";
+}
+
+function room(hass, id, key) {
+  const get = suffix => entity(hass.states, `sensor.cp_${key}_${suffix}`);
+  const target = get("effective_setpoint");
+  const current = get("zone_temperature");
+  const source = get("setpoint_source");
+  const verdict = get("comfort_verdict");
+  const request = entity(hass.states, `binary_sensor.cp_${key}_heat_request`);
+  const device = hass.devices?.[hass.entities?.[id]?.device_id];
+  const friendly = hass.states[id]?.attributes?.friendly_name?.replace(/\s*(有效目标温度|有效目标|有效设定温度|effective setpoint)$/i, "");
+  const title = device?.name_by_user || device?.name || friendly || key;
+  const short = title.replace(/(地暖|采暖)$/, "").trim() || title;
+  const symbol = roomSymbol(title);
+  const mode = label(source.state ?? target.attrs.source);
+  const summary = demandText(target.attrs.summary);
+  const reliable = num(current.state) !== null && num(target.state) !== null &&
+    [current, target].every(item => !item.attrs.feedback_quality || item.attrs.feedback_quality === "valid");
+  let badge = "待确认", tone = "";
+  if (request.state === "on") {
+    badge = "请求供暖";
+    tone = "heat";
+  } else if (request.state === "off" && reliable) {
+    const met = summary.endsWith("已达标") || num(current.state) >= num(target.state);
+    badge = met ? "已达标" : "暂无请求";
+    tone = met ? "ok" : "";
+  }
+  const minutes = verdict.attrs.overheated_minutes;
+  const comfortable = verdict.state === "ok";
+  return {
+    row: `<button class="zone" ${target.link} title="${esc(summary)}">
+      <strong>${esc(short)}</strong><small>${mode} ${temp(target.state, 1)}</small>
+      <span class="badge ${tone}">${badge}</span></button>`,
+    card: `<section class="card room">
+      <div class="row">${icon(symbol)}<h2>${esc(title)}</h2></div>
+      <button class="stats" ${verdict.link}>
+        <span>24 小时达标率<b>${format(verdict.attrs.compliance_pct, "%", 1)}</b></span>
+        <span>超温<b class="minutes ${num(minutes) > 0 ? "hot" : ""}">${format(minutes, " 分钟")}</b></span>
+      </button>
+      <div class="tiles">
+        ${tile(target, "有效目标", "thermometer", temp(target.state, 1))}
+        ${tile(current, "房间温度", "thermometer", temp(current.state, 1))}
+        ${tile(verdict, "舒适判定", comfortable ? "check" : "thermometer", label(verdict.state), comfortable ? "good" : "")}
+        ${tile(source, "目标来源", "calendar", mode)}
+      </div></section>`,
+  };
+}
+
+
+function timeline(recent) {
+  const events = Array.isArray(recent) ? recent.filter(Boolean).slice(0, 10) : [];
+  const ignition = events.findIndex(event => event.category === "burner" && event.burning === true);
+  return events.map((event, i) =>
+    `<div class="event ${i === ignition ? "ignition" : ""}">
+       <time title="${esc(event.at)}">${esc(String(event.at || "").slice(11,16))}</time>
+       <span>${esc(demandText(event.summary))}</span></div>`
+  ).join("") || '<p class="empty">暂无运行记录</p>';
+}
+
+function analysis(states, summary) {
+  const cycling = entity(states, "sensor.cp_cycling_quality");
+  const gas = entity(states, "sensor.cp_gas_today");
+  const days = entity(states, "sensor.cp_degree_days_today");
+  const metric = (item, name, value) =>
+    `<button ${item.link}><span>${name}</span><b>${esc(value)}</b></button>`;
+  const bins = cycling.attrs.histogram_heating;
+  const coverage = num(days.attrs.coverage);
+  return `<details class="card"><summary>运行分析</summary>
+    <div class="metrics">
+      ${metric(cycling, "24 小时采暖燃烧时长", format(cycling.attrs.heating_runtime_minutes_24h, " 分钟"))}
+      ${metric(cycling, "平均单次采暖时长", format(cycling.attrs.average_heating_burn_seconds, " 秒"))}
+      ${states["sensor.cp_gas_today"] ? metric(gas, "今日全屋用气（含热水、烹饪）", format(gas.state, " m³")) : ""}
+      ${states["sensor.cp_degree_days_today"] ? metric(days, "今日采暖度日", format(days.state)) +
+        metric(days, "室外温度覆盖率", coverage === null ? "—" :
+          format(coverage * 100, "%", 1) + (days.attrs.trusted === false ? " · 样本不足" : "")) : ""}
+    </div>
+    ${bins ? `<div class="bins">采暖燃烧分布 ${Object.entries(bins).map(([range, count]) =>
+      `<span>${esc(range)} · ${format(count, " 次")}</span>`).join("")}</div>` : ""}
+    <p class="empty">${esc(summary)}</p></details>`;
+}
+
+const PROBES = "sensor.cp_return_temperature";
+const BURNER = "sensor.cp_last_burn_duration";
+const SUGGESTION = "sensor.cp_suggested_supply_temp";
+const probeValue = side => side?.usable === true ? num(side.value) : null;
+function probeRow(states) {
+  const pair = states[PROBES];
+  const attrs = pair?.attributes;
+  if (!attrs?.supply?.entity_id && !attrs?.return?.entity_id) return "";
+  const delta = entity(states, "sensor.cp_delta_t");
+  const value = side => temp(pair.state === "unavailable" ? null : probeValue(side), 1);
+  return `<div class="probes">
+    ${attrs.supply?.entity_id ? `<button data-entity="${PROBES}">供水实测 <b>${value(attrs.supply)}</b></button>` : ""}
+    ${attrs.return?.entity_id ? `<button data-entity="${PROBES}">回水实测 <b>${value(attrs.return)}</b></button>` : ""}
+    ${attrs.supply?.entity_id && attrs.return?.entity_id ? `<button ${delta.link}>温差 ΔT <b>${temp(delta.state, 1)}</b></button>` : ""}
+  </div>`;
+}
+
+function dashboard(hass) {
+  const {states} = hass;
+  const get = id => entity(states, id);
+  const heat = get("sensor.cp_heating_state");
+  const system = get("climate.cp_system_thermostat");
+  const season = get("switch.cp_heating_season");
+  const mode = get("select.cp_control_mode");
+  const zones = get("sensor.cp_active_zones");
+  const outside = get("sensor.cp_outdoor_temperature");
+  const supply = get(SUGGESTION);
+  const boiler = get("sensor.cp_supply_temperature");
+  const active = heat.state === "heating";
+  const rooms = [];
+  for (const id of Object.keys(states)) {
+    const match = /^sensor\.cp_(.+)_effective_setpoint$/.exec(id);
+    if (match) rooms.push(room(hass, id, match[1]));
+  }
+  const full = heat.attrs.supply_summary || supply.attrs.summary;
+  const caption = num(supply.attrs.base_suggested) === null ? esc(full || "暂无供水建议") :
+    `室外 ${temp(supply.attrs.outdoor ?? outside.state, 1)} → 曲线 ${temp(supply.attrs.base_suggested, 1)} → 建议 <b>${temp(supply.state, 0)}</b>`;
+  return `<div class="top">
+    <section class="card">
+      <h2>实时决策与运行时间线</h2>
+      <div class="headline">${icon("fire", active ? "fire" : "")}
+        <div><h3>${esc(demandText(heat.attrs.summary) || (heat.state ? label(heat.state) : "采暖状态不可用"))}</h3>
+        <button class="supply" ${supply.link} title="${esc(full)}">${caption}</button></div>
+      </div>
+      ${rooms.map(r => r.row).join("") || '<p class="empty">暂无可用房间</p>'}
+      <div class="history"><h3>最近动态</h3><div class="timeline" tabindex="0">${timeline(heat.attrs.recent_events)}</div></div>
+    </section>
+    <section class="card overview">
+      <h2>系统总览</h2>
+      <div class="tiles">
+        ${tile(heat, "采暖状态", "radiator", label(heat.state), active ? "active" : "")}
+        ${tile(system, "全屋采暖总览", "thermometer", temp(system.attrs.temperature, 1))}
+        ${tile(season, "采暖季", "calendar", label(season.state), season.state === "on" ? "good" : "")}
+        ${tile(mode, "控制模式", "sliders", label(mode.state))}
+        ${tile(zones, "需求分区数", "layers", format(zones.state))}
+        ${tile(outside, "室外温度", "thermometer", temp(outside.state))}
+        ${tile(supply, "建议供水温度", "water", temp(supply.state, 0))}
+        ${tile(boiler, "锅炉设定水温", "flame", temp(boiler.state))}
+      </div>
+      ${probeRow(states)}
+    </section>
+  </div>
+  ${rooms.length ? `<div class="rooms">${rooms.map(r => r.card).join("")}</div>` : ""}
+  <section class="card curves"><div class="chart-body">
+    <div class="row"><h2>采暖曲线</h2>
+      <div class="tabs"><button id="history">近 24 小时</button><button id="weather">天气补偿</button></div>
+    </div>
+    <div class="chart" aria-live="polite"></div></div>
+  </section>
+  ${analysis(states, full)}`;
+}
+
+
+const chartCSS = `
+  .probes,.tabs,.legend { display: flex; align-items: center; flex-wrap: wrap }
+  .probes { margin-top: 8px; justify-content: space-evenly; border-radius: 10px; background: var(--strip); padding: 3px; gap: 2px 10px }
+  .probes button { padding: 3px 0; color: var(--muted); font-size: 12px }
+  .probes b,.legend b { color: var(--ink) }
+  .overview .probes b { font-size: 13px }
+  .curves .row { justify-content: space-between; flex-wrap: wrap }
+  .tabs { padding: 2px; background: var(--soft); border-radius: 12px }
+  .tabs button { padding: 4px 10px; border-radius: 9px; color: var(--muted); font-size: 12px }
+  .tabs [aria-pressed=true] { background: var(--surface); color: var(--ink); box-shadow: 0 1px 4px #18202A15; font-weight: 600 }
+  .legend { gap: 4px 16px; margin-top: 6px }
+  .legend,.chart p { font-size: 12px; color: var(--muted) }
+  .legend i { display: inline-block; width: 18px; border-top: 3px solid var(--amber); vertical-align: middle; margin-right: 6px }
+  .legend .back { border-color: var(--jade) }
+  .legend .burn { border-top: 9px solid var(--line) }
+  .chart svg { display: block; width: 100%; height: auto; color: var(--muted); font: 11px system-ui,sans-serif }
+  .chart .empty { padding-top: 10px }
+  .curves { padding-block: 8px }
+  @container pilot (min-width: 871px) {
+    .chart-body { display: grid; grid-template-columns: auto 1fr auto; gap: 0 18px; align-items: center }
+    .curves .row,.chart { display: contents }
+    .curves h2 { grid-area: 1/1 }
+    .tabs { grid-area: 1/3 }
+    .legend { grid-area: 1/2; margin: 0 }
+    .chart svg,.chart p { grid-column: 1/-1 }
+  }
+  @container pilot (max-width:490px) {
+    .tabs button { padding: 6px 9px; font-size: 13px }
+    .curves .row { gap: 8px }
+    .probes button { display: grid; gap: 2px; font-size: 12px; text-align: center }
+    .legend { font-size: 12px; gap: 6px 12px }
+  }
+`;
+
+const DAY = 86400;
+function historySeries(data, start, end) {
+  const supply = [], back = [], burns = [];
+  for (const row of data[PROBES] || []) {
+    const at = Math.max(start, row.lu);
+    const attrs = row.s === "unavailable" ? null : row.a;
+    supply.push([at, probeValue(attrs?.supply)]);
+    back.push([at, probeValue(attrs?.return)]);
+  }
+  const rows = data[BURNER] || [];
+  let known = false;
+  rows.forEach((row, index) => {
+    const a = row.a;
+    if (row.s === "unavailable" || a?.quality !== "valid") return;
+    known = true;
+    if (a.burning !== true || a.kind !== "heating") return;
+    const left = Math.max(start, row.lu);
+    const right = Math.min(end, rows[index + 1]?.lu ?? end);
+    if (right <= left) return;
+    const previous = burns.at(-1);
+    if (previous?.[1] === left) previous[1] = right;
+    else burns.push([left, right]);
+  });
+  return {supply, back, burns, known};
+}
+
+function plot(width, start, end, lines, burns, tick, marker, preview = false) {
+  const height = preview ? 116 : width < 800 ? 155 : 110;
+  let low = Infinity, high = -Infinity;
+  for (const series of lines) {
+    for (const [, y] of series) {
+      if (y === null) continue;
+      low = Math.min(low, y);
+      high = Math.max(high, y);
+    }
+  }
+  const measured = Number.isFinite(low);
+  if (measured) {
+    low = Math.floor(low) - 1;
+    high = Math.ceil(high) + 1;
+  }
+  const w = Math.max(220, width);
+  const x = t => 44 + (w - 70) * (t - start) / (end - start);
+  const y = v => 10 + height * (high - v) / (high - low);
+  const parts = [`<svg viewBox="0 0 ${w} ${height + 34}" aria-hidden="true" fill="currentColor">`];
+  for (const [a,b] of burns) {
+    parts.push(`<rect x="${x(a)}" y="10" width="${Math.max(1,x(b)-x(a))}" height="${height}" fill="var(--line)"/>`);
+  }
+  if (measured) {
+    for (let i = 0; i <= 4; i++) {
+      const v = low + (high-low)*i/4;
+      parts.push(`<path d="M44 ${y(v)}H${w-26}" stroke="var(--line)"/>
+        <text x="36" y="${y(v)+4}" text-anchor="end">${Number(v.toFixed(1))}°</text>`);
+    }
+  }
+  const ticks = w < 300 ? 3 : w < 500 ? 4 : preview ? 5 : 8;
+  for (let i=0; i<=ticks; i++) {
+    const t = start + (end-start)*i/ticks;
+    parts.push(`<text x="${x(t)}" y="${height + 27}" text-anchor="middle">${esc(tick(t))}</text>`);
+  }
+  lines.forEach((series, i) => {
+    let path = "", drawing = false;
+    for (const [t,v] of series) {
+      if (v === null) { drawing = false; continue; }
+      const point = `${x(t).toFixed(1)} ${y(v).toFixed(1)}`;
+      path += drawing ? `L${point}` : `M${point}l0 0`;
+      drawing = true;
+    }
+    parts.push(`<path d="${path}" fill="none" stroke="${i ? "var(--jade)" : "var(--amber)"}"
+       stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>`);
+  });
+  if (marker && marker[0] >= start && marker[0] <= end && marker[1] >= low && marker[1] <= high) {
+    parts.push(`<circle cx="${x(marker[0])}" cy="${y(marker[1])}" r="5" fill="${marker[2] ? "var(--jade)" : "var(--amber)"}" stroke="var(--surface)" stroke-width="2"/>`);
+  }
+  return parts.join("") + "</svg>";
+}
+
+function weatherChart(item, width) {
+  const {weather_curve: curve, outdoor, feedback_trim, quality} = item.attrs;
+  const pts = curve?.points;
+  if (!Array.isArray(pts) || pts.length < 2) return '<p class="empty">暂无天气补偿曲线</p>';
+  const marker = quality === "valid" && num(outdoor) !== null && num(item.state) !== null
+    ? [num(outdoor), num(item.state)] : null;
+  const status = marker ? `室外 ${temp(marker[0], 1)} → 建议 <b>${temp(marker[1], 0)}</b>` : "当前室外读数不可用";
+  return `<div class="legend"><span><i></i>${curve.night ? "夜间" : "日间"}建议供水</span>
+      <span>${status}</span><span>室温微调 ${temp(feedback_trim, 1)}</span></div>
+    ${plot(width, pts[0][0], pts.at(-1)[0], [pts], [], t => temp(Number(t.toFixed(1))), marker)}
+    <p>横轴为室外温度，纵轴为建议供水温度，已计入当前偏移和限温。</p>`;
+}
+
+// Preview only. Follow the same two anchors, offsets and bends as sensor._weather_curve.
+function curvePreview(draft, attrs, width, invalid) {
+  const {outdoor_design:cold, outdoor_stop:warm, supply_design:hot, supply_eco:eco,
+    supply_min:min, supply_max:max, night_offset:night, weather_feedback_max_trim:limit} = draft;
+  const warning = message => `<strong>曲线预览</strong><p role="status">${message}</p>`;
+  if (invalid) return warning("请补全参数并检查输入范围和步长。");
+  if (warm <= cold) return warning("暖天室外温度需高于冷天室外温度。");
+  if (min >= max) return warning("供水温度下限需低于上限。");
+  if ([hot, eco].some(v => v < min || v > max)) return warning("冷天和暖天供水温度都需在供水上下限内。");
+
+  const outdoor = attrs.quality === "valid" ? num(attrs.outdoor) : null;
+  const trim = draft.weather_feedback_enabled && outdoor !== null
+    ? Math.max(-limit, Math.min(limit, num(attrs.feedback_trim) ?? 0)) : 0;
+  const slope = (eco - hot) / (warm - cold);
+  if (!Number.isFinite(slope)) return warning("请检查冷天和暖天的室外温度差。");
+  const start = Math.min(-20, cold, outdoor ?? cold);
+  const end = Math.max(30, warm, outdoor ?? warm);
+  const supply = (x, offset) => Math.max(min, Math.min(max, hot + slope*(x-cold) + offset + trim));
+  function line(offset) {
+    const points = new Set([start, cold, warm, end]);
+    if (outdoor !== null) points.add(outdoor);
+    if (slope) {
+      for (const bound of [min,max]) {
+        const bend = cold + (bound - hot - trim - offset) / slope;
+        if (bend > start && bend < end) points.add(bend);
+      }
+    }
+    return [...points].sort((a,b) => a-b).map(x => [x,supply(x,offset)]);
+  }
+  const lines = night ? [line(0), line(night)] : [line(0)];
+  const isNight = attrs.weather_curve?.night === true;
+  const marker = outdoor === null ? null : [outdoor, supply(outdoor, isNight ? night : 0), isNight && night !== 0];
+  const status = marker
+    ? `室外 ${temp(outdoor)} → ${isNight ? "夜间" : "日间"}建议 <b>${temp(marker[1],0)}</b> · 室温微调 ${temp(trim)}`
+    : "当前室外读数不可用，仅展示基础曲线";
+  return `<div class="legend"><strong>曲线预览</strong><span><i></i>${night ? "日间" : "日夜相同"}</span>
+    ${night ? '<span><i class="back"></i>夜间</span>' : ""}</div>
+    ${plot(width, start, end, lines, [], x => Number(x.toFixed(1)) + "°", marker, true)}
+    <p aria-live="polite">${status}</p>`;
+}
+
+function historyChart(history, width, zone) {
+  if (!history || history.message) return `<p class="empty">${esc(history?.message || "正在读取采暖历史…")}</p>`;
+  const {supply, back, burns, known, end} = history;
+  const hasSupply = supply.some(p => p[1] !== null);
+  const hasBack = back.some(p => p[1] !== null);
+  const clock = new Intl.DateTimeFormat("zh-CN", {hour:"2-digit", minute:"2-digit", timeZone:zone, hour12:false});
+  const legend = [
+    hasSupply && '<span><i></i>供水实测</span>',
+    hasBack && '<span><i class="back"></i>回水实测</span>',
+    burns.length && '<span><i class="burn"></i>采暖燃烧时段</span>',
+  ].filter(Boolean).join("");
+  if (!legend) return '<p class="empty">近 24 小时暂无供回水实测或采暖燃烧记录</p>';
+  return `<div class="legend">${legend}</div>
+    ${plot(width, end-DAY, end, [supply, back], burns, t => clock.format(t*1000))}
+    <p>${!hasSupply && !hasBack ? "暂无有效水温记录。" : ""}
+       ${burns.length ? "阴影仅标出已确认的采暖燃烧时段。" : known ? "未记录到采暖燃烧。" : "暂无可用的燃烧历史。"}</p>`;
+}
+
+
+
+const settingsCSS = `
+  [hidden] { display: none !important }
+  #back { margin-left: auto; color: var(--muted); font-size: 13px; padding-block: 10px }
+  #settings,.actions button,.room-tools button,#add-zone { border-radius: 10px; border: 1px solid var(--line);
+    padding: 6px 10px; font-size: 13px; background: var(--surface); font-weight: 600 }
+  #settings { margin-left: auto; display: flex; align-items: center; gap: 8px; color: var(--icon) }
+  .settings { grid-template-columns: 154px minmax(0,1fr); align-items: start }
+  .settings nav { display: grid; gap: 3px; padding: 7px; position: sticky; top: 56px }
+  .settings nav button { padding: 9px 12px; border-radius: 10px; color: var(--muted); font-size: 13px }
+  .settings nav button[aria-current=true] { color: var(--ink); background: var(--soft); font-weight: 650 }
+  .settings-head { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; margin-bottom: 3px }
+  .settings-head h2 { margin-right: auto }
+  .settings-head button { font-size: 12px; color: var(--muted); padding: 3px 4px }
+  #show-hints { display: flex; align-items: center; gap: 5px }
+  #show-hints::after { content: ""; border-radius: 12px; width: 26px; height: 15px;
+    background: radial-gradient(circle at 7.5px center,var(--surface) 5px,transparent 6px) var(--outline) }
+  #show-hints[aria-checked=true]::after { background-position: 11px 0; background-color: var(--ink) }
+  #reset-defaults { border-left: 1px solid var(--line); padding-left: 12px }
+  .diagnostic-badge { display: inline-block; padding: 2px 7px; border-radius: 10px; margin-left: 6px;
+    font-size: 11px; vertical-align: middle; color: var(--muted); background: var(--soft); font-weight: 500 }
+  .settings.no-hints .hint { display: none }
+  .settings .hint { font-size: 11px; font-weight: 400; line-height: 1.35 }
+  .settings .range,.settings label { display: grid; align-content: start; gap: 3px; color: var(--ink); font-size: 12px; font-weight: 600 }
+  .range .row { gap: 7px }
+  .settings h3 small { font-weight: 400 }
+  .curve-editor { display: grid; grid-template-columns: minmax(0,44fr) minmax(0,56fr); gap: 16px; align-items: center }
+  .curve-preview { padding: 9px 12px; background: var(--strip); border-radius: 12px }
+  .curve-preview .legend { margin: 0; gap: 4px 12px }
+  .curve-preview b { color: var(--ink) }
+  .curve-preview .legend strong { color: var(--ink); margin-right: auto }
+  .curve-preview svg { display: block; width: 100%; height: auto; color: var(--muted); font-size: 11px }
+  .settings .curve-preview p { margin-top: 3px }
+  .curve-fields,.feedback { grid-template-columns: repeat(2,minmax(0,1fr)) }
+  .settings .feedback { border-top: 1px solid var(--line); padding-top: 8px; align-items: center }
+  @container pilot (max-width:840px) {
+    .curve-editor { grid-template-columns: 1fr; gap: 9px }
+  }
+  .settings p,.settings small { font-size: 12px; color: var(--muted); overflow-wrap: anywhere }
+  .settings .error { color: var(--ink); font-weight: 600; border-left: 3px solid var(--ink); padding: 6px 12px; margin-block: 10px }
+  .settings .error:empty { display: none }
+  .settings fieldset { padding: 0; border: 0; margin: 10px 0 0; width: 100%; min-inline-size: 0 }
+  .settings .fields,.zone-list { display: grid; gap: 9px 12px; align-items: start }
+  .settings fieldset.fields { grid-template-columns: repeat(auto-fit,minmax(min(100%,260px),1fr)) }
+  .settings h3 { grid-column: 1/-1; padding-top: 9px; border-top: 1px solid var(--line) }
+  .presets { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 8px }
+  .presets button { display: grid; gap: 3px; padding: 7px 10px; font-size: 12px;
+    border: 1px solid var(--line); border-radius: 10px; font-variant-numeric: tabular-nums }
+  .presets strong { font-size: 13px; margin-right: 7px; color: var(--ink) }
+  .presets button[aria-pressed=true] { background: var(--soft); border-color: var(--icon) }
+  .presets button[aria-pressed=true] strong::before { content: "✓ " }
+  .presets button:enabled:hover { border-color: var(--icon) }
+  .presets button:disabled { border-style: dashed; color: var(--muted) }
+  .settings input,.settings select,.settings textarea { border: 1px solid var(--outline); padding: 5px 8px;
+    border-radius: 8px; color: var(--ink); background: var(--surface); width: 100%; font: inherit; font-size: 13px; font-weight: 400; min-height: 31px }
+  .settings select { text-overflow: ellipsis }
+  .settings input:focus,.settings select:focus,.settings textarea:focus { outline: 2px solid var(--icon); outline-offset: 1px }
+  .settings .toggle > span { display: flex; gap: 6px; align-items: center; min-height: 23px }
+  .settings .toggle small { padding-left: 21px }
+  .settings input[type=checkbox] { accent-color: var(--ink); width: 15px; height: 15px; min-height: 0; margin: 0; flex: none }
+  .settings .wide,.settings small,.room-tools { grid-column: 1/-1 }
+  .settings textarea { resize: vertical; line-height: 1.4 }
+  .zone-list { grid-template-columns: repeat(auto-fit,minmax(min(100%,290px),1fr)); gap: 10px }
+  .room-editor { display: grid; gap: 12px; padding: 14px; border: 1px solid var(--line); border-radius: 14px }
+  .room-editor strong { font-size: 15px; overflow-wrap: anywhere }
+  .room-editor details { border-top: 1px solid var(--line) }
+  .room-editor summary { padding: 10px 0 1px; font-size: 12px; color: var(--muted); font-weight: 500 }
+  .room-editor details[open] summary { padding-bottom: 12px; color: var(--ink) }
+  .room-editor .fields { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px 8px }
+  .room-editor textarea { font-variant-numeric: tabular-nums; line-height: 1.7 }
+  .room-tools { margin-top: 3px; border-top: 1px solid var(--line); padding-top: 10px }
+  .help-field { position: relative }
+  .no-hints .help-field :is(label,.range) { padding-top: 2px; gap: 5px }
+  .no-hints .help-field label > span { padding-right: 21px }
+  .field-help { display: none; position: absolute; right: -4px; top: -1px;
+    width: 24px; height: 24px; place-items: center; color: var(--muted); border-radius: 50% }
+  .field-help::before { content: "?"; display: grid; place-items: center; width: 13px; height: 13px;
+    border: 1px solid currentColor; border-radius: 50%; font: 600 11px/1 system-ui }
+  .no-hints .field-help { display: grid }
+  .field-help:hover,.field-help:focus-visible { background: var(--soft); color: var(--ink) }
+  .field-tip { display: none; pointer-events: none; position: absolute; right: 0; top: 25px; z-index: 2; width: max-content;
+    max-width: min(240px,100%); background: var(--ink); color: var(--surface);
+    border-radius: 9px; font-size: 12px; line-height: 1.6; padding: 8px 11px; box-shadow: 0 3px 12px #0002 }
+  .no-hints .field-help[aria-expanded=true] + .field-tip { display: block }
+  .actions,.room-tools { display: flex; align-items: center; justify-content: space-between; gap: 10px }
+  .room-tools button { font-size: 12px; padding: 4px 8px; color: var(--muted) }
+  .actions { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 10px }
+  .actions small { flex: 1 }
+  #save { color: var(--surface); background: var(--ink); border-color: var(--ink) }
+  #save:disabled { opacity: .48 }
+  #add-zone { font-size: 12px }
+  .notice { color: var(--ink); padding: 12px; background: var(--soft); border-radius: 10px; text-align: center }
+  @container pilot (min-width:681px) {
+    .settings fieldset.weather-fields { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px 12px; margin-top: 6px }
+    .settings .curve-fields { gap: 6px 12px }
+  }
+  @container pilot (max-width:1120px) {
+    .settings { grid-template-columns: 1fr }
+    .settings nav { position: static; grid-template-columns: repeat(6,minmax(0,1fr)); padding: 4px }
+    .settings nav button { padding: 7px 2px; text-align: center }
+  }
+  @container pilot (max-width:680px) {
+    .presets { grid-template-columns: 1fr; gap: 5px }
+    .presets button { display: flex; flex-wrap: wrap; justify-content: space-between;
+      align-items: center; min-height: 38px; padding: 6px 8px }
+    .settings nav { grid-template-columns: repeat(3,minmax(0,1fr)) }
+    .settings nav button { font-size: 12px; min-height: 34px }
+    .settings fieldset.fields { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px }
+    .settings .range,.settings label { font-size: 13px }
+    .settings .hint { font-size: 12px }
+    .settings .help-field:has(select,.toggle,.range,[name=short_cycle_seconds]),
+    .weather-fields > .help-field,.feedback .help-field { grid-column: 1/-1 }
+    .settings-head button { min-height: 34px }
+    .settings-head h2 { font-size: 14px }
+    .settings-head { gap: 2px 5px }
+    #reset-defaults { padding-left: 6px }
+    .field-help { width: 30px; height: 30px; top: -3px }
+    .field-tip { top: 28px }
+    .room-editor .fields { grid-template-columns: 1fr }
+    .settings input,.settings select,.settings textarea { font-size: 14px; min-height: 38px }
+    .settings .toggle { min-height: 30px }
+    .settings .actions button,#add-zone { min-height: 36px }
+  }
+  @container pilot (max-width:580px) {
+    .bar { gap: 9px }
+    #settings { font-size: 12px; padding: 8px 10px; gap: 6px }
+    .actions { flex-wrap: wrap; justify-content: end }
+    .actions small { flex: 0 0 100% }
+  }
+  @container pilot (max-width:350px) {
+    #settings svg { display: none }
+    .settings nav button { font-size: 12px }
+  }
+`;
+
+const sections = {
+  bindings: ["实体绑定", "选择热源与测温实体。供回水探头只用于监测，未安装的传感器可留空。"],
+  weather: ["天气补偿", ""],
+  zones: ["房间与日程", ""],
+  probes: ["探头参数", "探头阈值只影响监测与诊断。温差 ΔT 表示供水温度减去回水温度。"],
+  diagnostics: ["诊断与恢复", "设置燃烧统计和控制恢复的时间间隔。"],
+  energy: ["能耗统计", "选择全屋燃气表后统计用气量与采暖度日。读数可能包含生活热水和烹饪用气。"],
+};
+const checks = {
+  verify_set_hvac_mode_heating_only:"已确认关闭采暖不影响生活热水",
+  verify_set_temperature_is_supply:"已确认热源设定温度对应采暖供水温度",
+  verify_min_flow_hydraulics:"已确认水力条件和最小流量通过验收",
+};
+
+// Defaults mirror the integration selectors. Never reset bindings, verification or modes.
+const defaults = {
+  bindings: {outdoor_stale_minutes:90},
+  weather: {outdoor_design:0, supply_design:45, outdoor_stop:15, supply_eco:40,
+    supply_min:35, supply_max:55, night_offset:0, weather_feedback_enabled:true, weather_feedback_max_trim:3},
+  room: {target_step:.5, tolerance:.2, min_temp:16, max_temp:26, override_policy:"next_schedule",
+    override_minutes:120, cold_adjustment:false, aux_load:false},
+  probes: {probe_stale_seconds:900, probe_frozen_seconds:3600, delta_t_window_seconds:3600,
+    condensing_return_c:55, delta_t_healthy_min:5, delta_t_healthy_max:15, probe_max_divergence:25},
+  diagnostics: {short_cycle_seconds:300, startup_grace:120, periodic_audit:900},
+  energy: {degree_day_base_c:15.5},
+};
+const hints = {
+  boiler_entity:"选择控制采暖供水的热源。",
+  burner_state_entity:"用于统计点火次数和燃烧时长。",
+  supply_probe_entity:"测量流向房间的水温，可留空。",
+  return_temp_entity:"测量流回热源的水温，可留空。",
+  outdoor_temperature_entity:"天气补偿使用这只传感器的读数。",
+  outdoor_stale_minutes:"超时未更新，暂停自动调整供水温度。",
+  verify_set_hvac_mode_heating_only:"确认采暖与生活热水可独立控制。",
+  verify_set_temperature_is_supply:"确认调节的是供水温度。",
+  verify_min_flow_hydraulics:"请根据安装验收结果勾选。",
+  weather_mode:"允许下发还需设备核验和协调模式。",
+  night_offset:"填 -2 表示夜间降低 2°C，填 0 不降温。",
+  outdoor_design:"当地冷天的参考气温。",
+  supply_design:"冷天参考气温对应的水温。",
+  outdoor_stop:"暖天参考气温，超过后仍按曲线计算。",
+  supply_eco:"暖天参考气温对应的水温。",
+  supply_min:"建议水温不会低于此值。",
+  supply_max:"请按设备和地暖设计上限设置。",
+  weather_feedback_enabled:"根据房间偏冷或偏热修正曲线。",
+  weather_feedback_max_trim:"限制室温反馈能上调或下调的度数。",
+  entity_id:"选择该房间的温控器。",
+  name:"总览中显示的名称。",
+  mode:"自动模式跟随日程。",
+  target_step:"设备最小调温间隔。",
+  tolerance:"允许的温度回读误差。",
+  min_temp:"最低目标室温。",
+  max_temp:"最高目标室温。",
+  override_policy:"手动调温后何时恢复。",
+  override_minutes:"仅固定时长策略使用。",
+  cold_adjustment:"寒潮时允许提高目标。",
+  aux_load:"允许分担采暖负载。",
+  slots:"06:00=22 表示早上六点调到 22°C。用换行或 / 分隔，留空恢复默认日程。",
+  probe_stale_seconds:"超过此时间未更新，将忽略该探头读数。",
+  probe_frozen_seconds:"读数持续不变超过此时间，燃烧时判为卡死。",
+  delta_t_window_seconds:"统计最近这段时间的温差，稳定判断至少需要 10 分钟。",
+  condensing_return_c:"燃烧时平均回水不高于此值，提示可能冷凝。",
+  probe_max_divergence:"供回水温差的绝对值过大时，两只探头都暂不采信。",
+  short_cycle_seconds:"单次燃烧短于此时长计一次，排除已识别的生活热水。",
+  startup_grace:"启动或重载后，等待设备就绪再恢复正常控制。",
+  periodic_audit:"即使没有状态变化，也按此间隔复查并协调设备。",
+  gas_meter_entity:"可选全屋累计用气量，可能包含生活热水和烹饪。",
+  degree_day_base_c:"室外温度低于此值时，按温差累计采暖度日。",
+};
+const hint = key => `<small class="hint">${hints[key]}</small>`;
+const diagnosticBadge = '<span class="diagnostic-badge">仅用于诊断</span>';
+
+const curvePresets = [
+  ["温和", "室温常偏高", 42],
+  ["默认", "初次设置", 45],
+  ["加强", "冷天难达标", 48],
+].map(([name, hint, supply]) => ({
+  name, hint, points: {outdoor_design: 0, supply_design: supply, outdoor_stop: 15, supply_eco: 40},
+}));
+
+function formFields(hass, data, section) {
+  function number(key, title, min, max, step = "any", minutes = false) {
+    const scale = minutes ? 60 : 1;
+    const value = data[key] == null ? "" : minutes ? Number((data[key] / scale).toFixed(6)) : data[key];
+    const badge = key === "short_cycle_seconds" ? diagnosticBadge : "";
+    return `<label><span>${title}${badge}</span><input type="number" name="${key}" min="${min/scale}" max="${max/scale}"
+      ${minutes ? "data-minutes" : ""} step="${step}" value="${value}" required>${hint(key)}</label>`;
+  }
+  function duration(key, title, min, max) {
+    return number(key, title + "（分钟）", min, max, "any", true);
+  }
+  function toggle(key, title) {
+    return `<label class="toggle"><span><input name="${key}" type="checkbox" ${data[key] ? "checked" : ""}>${title}</span>${hint(key)}</label>`;
+  }
+  function choice(key, title, options, required = true) {
+    return `<label class="${key === "entity_id" ? "wide" : ""}">${title}<select name="${key}" ${required ? "required" : ""}>
+      ${Object.entries(options).map(([id, text]) =>
+        `<option value="${esc(id)}" ${id === (data[key] ?? "") ? "selected" : ""}>${esc(text)}</option>`).join("")}
+    </select>${hint(key)}</label>`;
+  }
+  function binding(key, title, domain = "sensor", temperature = false) {
+    const required = domain === "climate";
+    const options = {"": required ? "请选择实体" : "未绑定"};
+    for (const [id, state] of Object.entries(hass.states)) {
+      if (!id.startsWith(domain + ".") || hass.entities?.[id]?.platform === "climatepilot" ||
+          id.startsWith(domain + ".cp_")) continue;
+      const attrs = state.attributes || {};
+      if (temperature && attrs.device_class !== "temperature") continue;
+      options[id] = attrs.friendly_name ? `${attrs.friendly_name} · ${id}` : id;
+    }
+    const selected = data[key];
+    if (selected && !Object.hasOwn(options, selected)) options[selected] = `${selected}（请核对实体）`;
+    return choice(key, title, options, required);
+  }
+  switch (section) {
+    case "bindings": return [
+      binding("boiler_entity", "采暖热源", "climate"),
+      binding("burner_state_entity", "燃烧状态"),
+      binding("supply_probe_entity", "供水温度探头", "sensor", true),
+      binding("return_temp_entity", "回水温度探头", "sensor", true),
+      binding("outdoor_temperature_entity", "室外温度", "sensor", true),
+      number("outdoor_stale_minutes", "室外读数有效期（分钟）", 10, 1440),
+      "<h3>设备核验</h3><small>请按实际设备逐项确认。更换热源后需要重新核验。</small>",
+      ...Object.entries(checks).map(([key,title]) => toggle(key,title)),
+    ].join("");
+    case "weather": return [
+      choice("weather_mode", "天气补偿模式", {suggest:"仅建议",apply:"允许下发"}),
+      number("night_offset", "夜间供水降温（°C）", -10, 0, .5),
+      "<h3>供水曲线 <small>室外温度 → 供水温度 · 点选模板填入，保存后生效</small></h3>",
+      `<div class="presets wide" role="group" aria-label="供水曲线模板">
+        ${curvePresets.map(({name, points}, i) => `<button type="button" data-preset="${i}">
+          <span><strong>${name}</strong><small></small></span>
+          <span>${points.outdoor_design}° → ${points.supply_design}° · ${points.outdoor_stop}° → ${points.supply_eco}°</span>
+        </button>`).join("")}
+      </div>`,
+      '<div class="curve-editor wide"><div class="fields curve-fields">',
+      number("outdoor_design", "冷天室外温度（°C）", -40, 40),
+      number("supply_design", "冷天供水温度（°C）", 10, 90),
+      number("outdoor_stop", "暖天室外温度（°C）", -40, 40),
+      number("supply_eco", "暖天供水温度（°C）", 10, 90),
+      number("supply_min", "供水温度下限（°C）", 10, 90),
+      number("supply_max", "供水温度上限（°C）", 10, 90),
+      '</div><div class="curve-preview"></div></div>',
+      '<div class="fields feedback wide">',
+      toggle("weather_feedback_enabled", "按室温偏差微调供水温度"),
+      number("weather_feedback_max_trim", "室温反馈最大调节幅度（°C）", 1, 6, .5),
+      "</div>",
+    ].join("");
+    case "zones": return data.zones.map((zone,i) =>
+      `<div class="room-editor" data-zone="${i}">
+        <div class="row">${icon(roomSymbol(zone.name))}<strong>${esc(zone.name || "新房间")}</strong></div>
+        ${formFields(hass, zone, "room")}
+      </div>`).join("");
+    case "room": return [
+      choice("mode", "运行模式", {auto:"自动（日程）",comfort:"舒适",eco:"节能",away:"外出",manual:"手动"}),
+      `<label>每日时间与温度<textarea name="slots" rows="2" placeholder="06:00=22 / 22:00=19">${esc(data.slots)}</textarea>${hint("slots")}</label>`,
+      `<details ${data.entity_id && data.name ? "" : "open"}><summary>温控器与高级设置</summary><div class="fields">`,
+      binding("entity_id", "温控器", "climate"),
+      `<label class="wide">房间名称<input type="text" name="name" value="${esc(data.name)}" required>${hint("name")}</label>`,
+      number("target_step", "温控器步进（°C）", .1, 2),
+      number("tolerance", "回读容差（°C）", 0, 2),
+      number("min_temp", "允许下限（°C）", 5, 35),
+      number("max_temp", "允许上限（°C）", 5, 35),
+      choice("override_policy", "手动调温后恢复", {next_schedule:"下个日程节点",fixed_duration:"固定时长后",indefinite:"手动恢复"}),
+      number("override_minutes", "固定时长（分钟）", 0, 1440),
+      toggle("cold_adjustment", "允许寒潮室温修正"),
+      toggle("aux_load", "允许作为辅助热负载"),
+      '<div class="room-tools"><small>移除后保留原设备</small><button class="remove-zone" type="button">移除房间</button></div>',
+      "</div></details>",
+    ].join("");
+    case "probes": return [
+      duration("probe_stale_seconds", "读数过期", 60, 86400),
+      duration("probe_frozen_seconds", "燃烧时读数卡死", 60, 86400),
+      duration("delta_t_window_seconds", "温差滚动窗口", 300, 86400),
+      number("condensing_return_c", "冷凝判据回水温度（°C）", 20, 70),
+      `<div class="range" role="group" aria-label="健康温差范围">健康温差范围（°C）
+        <div class="row">${["min","max"].map((side,i) => {
+          const key = "delta_t_healthy_" + side;
+          return `<input type="number" name="${key}" aria-label="健康温差${i ? "上" : "下"}限" min="-10" max="40" step="any"
+            value="${esc(data[key])}" required>`;
+        }).join("至")}</div><small class="hint">稳定运行时，供水与回水的合理温差范围。</small></div>`,
+      number("probe_max_divergence", "最大允许偏差（°C）", .5, 30),
+    ].join("");
+    case "diagnostics": return [
+      duration("short_cycle_seconds", "短循环阈值", 10, 3600),
+      duration("startup_grace", "启动宽限期", 0, 3600),
+      duration("periodic_audit", "周期一致性校验", 60, 86400),
+    ].join("");
+    case "energy": return binding("gas_meter_entity","全屋燃气表（m³）") +
+      number("degree_day_base_c","采暖度日基准温度（°C）",10,25);
+  }
+}
+
+class ClimatePilotPanel extends HTMLElement {
+  constructor() {
+    super();
+    const root = this.attachShadow({mode:"open"});
+    root.innerHTML = `<style>${css}${chartCSS}${settingsCSS}</style>
+      <header><div class="bar"><button id="menu" aria-label="切换侧边栏">${svg("menu")}</button>
+        ${svg("radiator")}<h1>采暖总览</h1>
+        <button id="settings" hidden>${svg("sliders")}参数与实体</button>
+        <button id="back" hidden>返回总览</button></div></header>
+      <div role="status" class="notice" hidden></div>
+      <main></main><main class="settings" hidden></main>`;
+    this.main = root.querySelector("main");
+    this.editor = root.querySelector(".settings");
+    this.editor.classList.add("no-hints");
+    this.settingsButton = root.querySelector("#settings");
+    this.backButton = root.querySelector("#back");
+    this.backButton.onclick = () => this.cancelEditor();
+    this.settingsButton.onclick = () => this.openEditor();
+    this.editor.addEventListener("input", event => this.editField(event.target));
+    this.editor.addEventListener("click", event => this.editorClick(event.target.closest("button")));
+    this.resize = new ResizeObserver(() => this.draw());
+    root.addEventListener("click", event => {
+      const button = event.target.closest("button");
+      if (!button) return;
+      if (["weather","history"].includes(button.id)) {
+        this.tab = button.id;
+        this.draw();
+        return;
+      }
+      const entityId = button.dataset.entity;
+      if (button.id !== "menu" && !entityId) return;
+      this.dispatchEvent(new CustomEvent(entityId ? "hass-more-info" : "hass-toggle-menu", {
+        bubbles:true, composed:true, detail:entityId ? {entityId} : {},
+      }));
+    });
+  }
+
+
+  async openEditor() {
+    if (!this.ha.user?.is_admin || !this.editor.hidden) return;
+    this.shadowRoot.querySelector(".notice").hidden = true;
+    this.overviewScroll = this.scrollTop;
+    this.main.hidden = this.settingsButton.hidden = true;
+    this.editor.hidden = false;
+    this.backButton.hidden = false;
+    this.scrollTop = 0;
+    this.shadowRoot.querySelector("h1").textContent = "参数与实体";
+    this.editor.innerHTML = '<div class="card">正在读取配置…</div>';
+    const session = this.session = {};
+    try {
+      const result = await this.ha.callWS({type:"climatepilot/settings/get"});
+      if (this.session !== session) return;
+      this.snapshot = result;
+      this.draft = structuredClone(result.settings);
+      this.section = "bindings";
+      this.renderEditor();
+    } catch (error) {
+      if (this.session !== session) return;
+      this.editor.innerHTML = `<div class="card wide"><p role="alert" class="error">${esc(error?.message || "配置读取失败")}</p>
+        <div class="actions"><button id="cancel">返回总览</button></div></div>`;
+    }
+  }
+
+  cancelEditor() {
+    if (!this.saving && (!this.dirty || window.confirm("放弃全部未保存的修改？"))) this.closeEditor();
+  }
+
+  closeEditor() {
+    this.backButton.hidden = true;
+    this.backButton.disabled = false;
+    this.session = this.draft = this.snapshot = null;
+    this.saving = false;
+    this.preview = null;
+    this.editor.replaceChildren();
+    this.editor.hidden = true;
+    this.main.hidden = false;
+    this.settingsButton.hidden = !this.ha?.user?.is_admin;
+    this.shadowRoot.querySelector("h1").textContent = "采暖总览";
+    this.draw();
+    this.scrollTop = this.overviewScroll || 0;
+  }
+
+  get dirty() {
+    return this.draft && JSON.stringify(this.draft) !== JSON.stringify(this.snapshot.settings);
+  }
+
+  renderEditor() {
+    const [title, description] = sections[this.section];
+    this.editor.innerHTML = `<nav class="card" aria-label="设置分组">
+      ${Object.entries(sections).map(([key, [text]]) =>
+        `<button data-section="${key}" aria-current="${key === this.section}">${text}</button>`).join("")}
+      </nav>
+      <section class="card">
+        <div class="settings-head">
+          <h2>${title}${this.section === "probes" ? diagnosticBadge : ""}</h2>
+          <button type="button" role="switch" id="show-hints" aria-checked="${!this.editor.classList.contains("no-hints")}">参数说明</button>
+          <button type="button" id="reset-defaults">恢复默认值</button>
+        </div>${description ? `<p>${description}</p>` : ""}
+        <fieldset class="${this.section === "zones" ? "zone-list" : this.section === "weather" ? "fields weather-fields" : "fields"}">
+          ${formFields(this.ha, this.draft, this.section)}
+        </fieldset>
+        <p role="alert" class="error"></p>
+        <div class="actions"><small>保存全部分组后会重新加载采暖配置</small>
+          ${this.section === "zones" ? '<button id="add-zone" type="button">＋ 添加房间</button>' : ""}
+          <button id="cancel">取消</button><button id="save" ${this.dirty ? "" : "disabled"}>保存设置</button>
+        </div>
+      </section>`;
+    this.setupFieldHelp();
+    this.syncPresets();
+  }
+
+  setupFieldHelp() {
+    for (const hint of this.editor.querySelectorAll(".hint")) {
+      const label = hint.parentElement;
+      const field = label.querySelector("[name]");
+      const wrapper = document.createElement("div");
+      wrapper.className = "help-field" + (label.matches(".wide,.room-editor .toggle") ? " wide" : "");
+      label.before(wrapper);
+      wrapper.append(label);
+      const help = document.createElement("button");
+      help.type = "button";
+      help.className = "field-help";
+      const title = label.getAttribute("aria-label") || label.firstChild.textContent.replace("仅用于诊断", "").trim();
+      help.setAttribute("aria-label", title + "说明");
+      const tip = document.createElement("span");
+      tip.id = `tip-${label.closest("[data-zone]")?.dataset.zone ?? this.section}-${field.name}`;
+      tip.className = "field-tip";
+      tip.setAttribute("role", "tooltip");
+      tip.textContent = hint.textContent;
+      help.setAttribute("aria-describedby", tip.id);
+      wrapper.append(help, tip);
+      const show = active => help.setAttribute("aria-expanded", String(active));
+      show(false);
+      help.onpointerenter = e => { if (e.pointerType === "mouse") show(true); };
+      help.onpointerleave = e => { if (e.pointerType === "mouse") show(false); };
+      help.onfocus = () => { if (help.matches(":focus-visible")) show(true); };
+      help.onblur = () => show(false);
+      help.onclick = e => {
+        if (e.pointerType === "touch") {
+          const open = help.getAttribute("aria-expanded") === "true";
+          help.focus({preventScroll:true});
+          show(!open);
+        } else show(true);
+      };
+      help.onkeydown = e => { if (e.key === "Escape") show(false); };
+    }
+  }
+
+  syncPresets() {
+    if (this.section !== "weather") return;
+    this.draw();
+    const {supply_min: min, supply_max: max} = this.draft;
+    for (const button of this.editor.querySelectorAll("[data-preset]")) {
+      const {points, hint} = curvePresets[button.dataset.preset];
+      const valid = min !== null && max !== null && min < max;
+      button.disabled = !valid || points.supply_eco < min || points.supply_design > max;
+      button.querySelector("small").textContent = !valid ? "请核对上下限" :
+        button.disabled ? "超出供水范围" : hint;
+      const matches = Object.entries(points).every(([key, value]) => this.draft[key] === value);
+      button.setAttribute("aria-pressed", String(matches && !button.disabled));
+    }
+  }
+
+  editField(input) {
+    if (!input.name || !this.draft || this.saving) return;
+    const zone = input.closest("[data-zone]");
+    const obj = zone ? this.draft.zones[Number(zone.dataset.zone)] : this.draft;
+    let value = input.value;
+    if (input.type === "number") {
+      value = num(value);
+      if (input.hasAttribute("data-minutes") && value !== null) {
+        const seconds = value * 60;
+        value = Math.abs(seconds - Math.round(seconds)) < .00004 ? Math.round(seconds) : Number(seconds.toFixed(8));
+      }
+    }
+    if (input.type === "checkbox") value = input.checked;
+    if (input.tagName === "SELECT" && !value) value = null;
+    obj[input.name] = value;
+    if (input.name === "boiler_entity") {
+      for (const key of Object.keys(checks)) {
+        this.draft[key] = false;
+        this.editor.querySelector(`[name="${key}"]`).checked = false;
+      }
+    }
+    if (input.name === "entity_id" && !obj.zone_id && !obj.name && value) {
+      const attrs = this.ha.states[value]?.attributes || {};
+      obj.name = attrs.friendly_name || value.split(".")[1];
+      zone.querySelector("[name=name]").value = obj.name;
+      const step = num(attrs.target_temp_step);
+      if (step >= .1 && step <= 2) {
+        obj.target_step = step;
+        zone.querySelector("[name=target_step]").value = step;
+      }
+    }
+    if (zone && ["name", "entity_id"].includes(input.name)) {
+      zone.querySelector("strong").textContent = obj.name || "新房间";
+      zone.querySelector(".icon").innerHTML = svg(roomSymbol(obj.name));
+    }
+    this.syncPresets();
+    this.editor.querySelector("#save").disabled = !this.dirty;
+  }
+
+  editorClick(button) {
+    if (!button || this.saving) return;
+    if (button.id === "cancel") {
+      this.cancelEditor();
+    } else if (button.id === "show-hints") {
+      const show = !this.editor.classList.toggle("no-hints");
+      button.setAttribute("aria-checked", String(show));
+      this.draw();
+    } else if (button.id === "reset-defaults") {
+      const text = {
+        bindings:"仅恢复室外读数有效期，保留绑定和核验。",
+        weather:"恢复曲线、供水上下限、夜间降温和室温反馈，保留补偿模式。",
+        zones:"恢复所有房间的温控参数和覆盖策略，保留房间、实体、模式和日程。",
+        energy:"仅恢复采暖度日基准温度，保留燃气表。",
+      }[this.section] || "只影响当前分组。";
+      if (!window.confirm(`恢复「${sections[this.section][0]}」默认值？${text}保存后生效。`)) return;
+      if (this.section === "zones") {
+        for (const zone of this.draft.zones) Object.assign(zone, defaults.room);
+      } else {
+        Object.assign(this.draft, defaults[this.section]);
+      }
+      this.renderEditor();
+    } else if (button.dataset.section) {
+      this.section = button.dataset.section;
+      this.renderEditor();
+      this.scrollTop = 0;
+    } else if (button.dataset.preset !== undefined && !button.disabled) {
+      const {points} = curvePresets[button.dataset.preset];
+      for (const [key, value] of Object.entries(points)) {
+        this.editor.querySelector(`[name="${key}"]`).value = value;
+      }
+      Object.assign(this.draft, points);
+      this.syncPresets();
+      this.editor.querySelector("#save").disabled = !this.dirty;
+    } else if (button.id === "add-zone") {
+      this.draft.zones.push({
+        zone_id:"", entity_id:"", name:"", mode:"auto", ...defaults.room,
+        slots:"06:00=22 / 09:00=19 / 17:00=22 / 23:00=20",
+      });
+      this.renderEditor();
+      this.editor.querySelectorAll("[name=entity_id]")[this.draft.zones.length-1].focus();
+    } else if (button.classList.contains("remove-zone")) {
+      const index = Number(button.closest("[data-zone]").dataset.zone);
+      this.draft.zones.splice(index, 1);
+      this.renderEditor();
+    } else if (button.id === "save") {
+      this.saveEditor();
+    }
+  }
+
+  async saveEditor() {
+    if (!this.dirty || this.saving || !this.ha.user?.is_admin) return;
+    const invalid = this.editor.querySelector(":invalid:not(fieldset)");
+    if (invalid) {
+      const details = invalid.closest("details");
+      if (details) details.open = true;
+      invalid.reportValidity();
+      return;
+    }
+    const {entry_id, revision, settings} = this.snapshot;
+    const removed = settings.zones.filter(old => !this.draft.zones.some(z => z.zone_id === old.zone_id));
+    const warning = removed.length ? `将停止协调：${removed.map(z => z.name).join("、")}。` : "";
+    if (!window.confirm(`${warning}保存全部修改并重新加载采暖配置？`)) return;
+    const session = this.session;
+    this.saving = this.backButton.disabled = true;
+    this.editor.querySelector(".error").textContent = "";
+    for (const el of this.editor.querySelectorAll("button,fieldset")) el.disabled = true;
+    this.editor.querySelector("#save").textContent = "正在保存…";
+    try {
+      const submitted = {...this.draft};
+      if (submitted.boiler_entity !== settings.boiler_entity && Object.keys(checks).some(k => submitted[k])) {
+        submitted.verified_boiler_entity = submitted.boiler_entity;
+      }
+      await this.ha.callWS({type:"climatepilot/settings/save", entry_id, revision, settings:submitted});
+      if (this.session !== session) return;
+      this.closeEditor();
+      const notice = this.shadowRoot.querySelector(".notice");
+      notice.textContent = "采暖设置已保存";
+      notice.hidden = false;
+      clearTimeout(this.noticeTimer);
+      this.noticeTimer = setTimeout(() => { notice.hidden = true; }, 4500);
+    } catch (error) {
+      if (this.session !== session) return;
+      this.saving = this.backButton.disabled = false;
+      const alert = this.editor.querySelector(".error");
+      alert.textContent = error?.message || "保存失败，请重新读取配置并核对结果。";
+      for (const el of this.editor.querySelectorAll("button,fieldset")) el.disabled = false;
+      this.syncPresets();
+      this.editor.querySelector("#save").textContent = "保存设置";
+      alert.scrollIntoView({block:"nearest"});
+    }
+  }
+
+  connectedCallback() {
+    this.resize.observe(this);
+    this.refresh();
+    this.timer = setInterval(() => this.refresh(), 300000);
+  }
+
+  disconnectedCallback() {
+    clearInterval(this.timer);
+    this.resize.disconnect();
+    this.request = null;
+    this.sources = null;
+  }
+
+  set hass(hass) {
+    if (!hass?.states) return;
+    this.toggleAttribute("dark", Boolean(hass.themes?.darkMode));
+    this.ha = hass;
+    if (!hass.user?.is_admin && !this.editor.hidden) this.closeEditor();
+    this.settingsButton.hidden = !hass.user?.is_admin || !this.editor.hidden;
+    const markup = dashboard(hass);
+    if (this.markup !== markup) {
+      const open = this.main.querySelector("details")?.open;
+      const scroll = this.main.querySelector(".timeline")?.scrollTop;
+      const focus = this.shadowRoot.activeElement;
+      const index = [...this.main.querySelectorAll("button,summary,.timeline")].indexOf(focus);
+      // Keep the plotted height through a state refresh, before any layout read
+      // can clamp the user's scroll position to an empty chart.
+      const curves = this.main.querySelector(".curves");
+      this.main.innerHTML = markup;
+      if (curves) this.main.querySelector(".curves").replaceWith(curves);
+      this.markup = markup;
+      this.main.querySelector("details").open = !!open;
+      this.main.querySelector(".timeline").scrollTop = scroll || 0;
+      if (index >= 0) {
+        const next = this.main.querySelectorAll("button,summary,.timeline")[index];
+        if (next && next.dataset.entity === focus.dataset.entity) next.focus({preventScroll:true});
+      }
+    }
+    const ids = [PROBES, BURNER].filter(id => hass.states[id]);
+    const sources = ids.join(",");
+    if (this.sources !== sources) {
+      this.sources = sources;
+      this.ids = ids;
+      this.history = null;
+      this.request = null;
+      this.refresh();
+    }
+    this.draw();
+  }
+
+  async refresh() {
+    if (!this.isConnected || !this.ha || this.request) return;
+    if (!this.ids.length || !this.ha.callWS) {
+      this.history = {message:"暂无可读取的供回水或燃烧历史"};
+      this.draw();
+      return;
+    }
+    const request = this.request = {};
+    const end = Date.now() / 1000;
+    try {
+      const result = await this.ha.callWS({
+        type:"history/history_during_period", entity_ids:this.ids,
+        start_time:new Date((end-DAY)*1000).toISOString(), end_time:new Date(end*1000).toISOString(),
+        include_start_time_state:true, significant_changes_only:false, minimal_response:false, no_attributes:false,
+      });
+      if (request !== this.request) return;
+      this.history = {end, ...historySeries(result, end-DAY, end)};
+    } catch (error) {
+      if (request !== this.request) return;
+      this.history = {message:"历史数据读取失败，请检查 HA 历史记录和实体访问权限。"};
+      console.warn("ClimatePilot history unavailable", error);
+    } finally {
+      if (this.request === request) this.request = null;
+    }
+    this.draw();
+  }
+
+  draw() {
+    if (!this.editor.hidden) {
+      const preview = this.editor.querySelector(".curve-preview");
+      if (!preview) return;
+      const sameSource = this.draft.outdoor_temperature_entity === this.snapshot.settings.outdoor_temperature_entity;
+      const attrs = sameSource ? entity(this.ha.states, SUGGESTION).attrs : {};
+      const invalid = !!this.editor.querySelector("input:invalid") ||
+        Object.keys(defaults.weather).some(key => this.draft[key] == null);
+      const html = curvePreview(this.draft, attrs, preview.clientWidth - 24, invalid);
+      if (this.preview?.node !== preview || this.preview.html !== html) {
+        preview.innerHTML = html;
+        this.preview = {node:preview, html};
+      }
+      return;
+    }
+    const chart = this.main.querySelector(".chart");
+    if (!chart || !this.ha || this.main.hidden) return;
+    const width = chart.parentElement.clientWidth;
+    const item = entity(this.ha.states, SUGGESTION);
+    // The configured curve exists even before the first outdoor reading.
+    if (this.ha.states[SUGGESTION]?.state === "unknown") {
+      item.attrs = this.ha.states[SUGGESTION].attributes ?? {};
+    }
+    const tab = this.tab || (this.ids.length ? "history" : "weather");
+    for (const button of this.main.querySelectorAll(".tabs button")) {
+      button.setAttribute("aria-pressed", String(button.id === tab));
+    }
+    const zone = this.ha.config?.time_zone;
+    const data = tab === "history" ? this.history : this.ha.states[SUGGESTION];
+    if (this.last?.chart === chart && this.last.width === width && this.last.tab === tab &&
+        this.last.data === data && this.last.zone === zone) return;
+    chart.innerHTML = tab === "history" ? historyChart(this.history, width, zone) : weatherChart(item, width);
+    this.last = {chart, width, tab, data, zone};
+  }
+}
+
+if (!customElements.get("climatepilot-panel")) {
+  customElements.define("climatepilot-panel", ClimatePilotPanel);
+}

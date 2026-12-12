@@ -359,7 +359,10 @@ class BurnerStats:
         # never drag the space-heating grade down, so it is graded separately.
         grade_heating = self._grade_counts(heating_cycles)
         grade_dhw = self._grade_counts(dhw_cycles)
-        cycling_quality, cycling_reason = self._cycling_quality(heating_cycles)
+        heating_runtime = sum(dur for _, dur, _ in heating_cycles)
+        heating_count = len(heating_cycles)
+        average = heating_runtime / heating_count if heating_count else None
+        cycling_quality, cycling_reason = self._cycling_quality(average, heating_count)
 
         return {
             "state": self._state,
@@ -381,7 +384,8 @@ class BurnerStats:
             "unknown_kind_starts_24h": unknown_24h,
             "burns_24h": len(cycles),
             "runtime_24h": runtime,
-            "heating_runtime_24h": sum(dur for _, dur, _ in heating_cycles),
+            "heating_runtime_24h": heating_runtime,
+            "average_heating_burn_seconds": round(average, 1) if average is not None else None,
             "dhw_runtime_24h": sum(dur for _, dur, _ in dhw_cycles),
             "short_cycles_24h": short_cycles,
             "short_cycle_alert": short_cycles >= self._short_cycle_min_count,
@@ -421,9 +425,7 @@ class BurnerStats:
             counts[self._grade_for(duration)] += 1
         return counts
 
-    def _cycling_quality(
-        self, heating_cycles: list[tuple[datetime, float, str]]
-    ) -> tuple[str, str]:
+    def _cycling_quality(self, average: float | None, count: int) -> tuple[str, str]:
         """Grade the window's **space-heating** combustion quality.
 
         Returns ``(quality, reason)``. Domestic-hot-water burns are excluded by
@@ -435,11 +437,9 @@ class BurnerStats:
         fault (the same discipline as ``COMBINATION_NONE`` meaning only "no
         demand").
         """
-        if not heating_cycles:
+        if average is None:
             return QUALITY_UNKNOWN, "no heating burns in the last 24h"
-        average = sum(dur for _, dur, _ in heating_cycles) / len(heating_cycles)
         quality = self._grade_for(average)
-        count = len(heating_cycles)
         return quality, f"average {average:.0f}s over {count} heating burns"
 
     @property
