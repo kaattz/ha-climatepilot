@@ -30,7 +30,11 @@ from .const import (
     DEFAULT_ZONE_TOLERANCE,
     FEEDBACK_STALE,
     FEEDBACK_UNAVAILABLE,
+    FEEDBACK_UNCERTAIN,
     FEEDBACK_VALID,
+    HVAC_ACTION_HEATING,
+    HVAC_ACTION_OFF,
+    HVAC_MODE_OFF,
     OVERRIDE_NEXT_SCHEDULE,
     REASON_ENTITY_UNAVAILABLE,
     REASON_LATE_ECHO,
@@ -57,6 +61,19 @@ SYNC_ECHO = "echo"
 SYNC_EXTERNAL = "external"
 SYNC_UNCHANGED = "unchanged"
 SYNC_UNCERTAIN = "uncertain"
+
+
+def zone_request(zone: ZoneState) -> bool | None:
+    """Share one three-state demand signal across control, diagnostics and HA."""
+    if zone.feedback_quality != FEEDBACK_VALID or zone.hvac_mode in (
+        None, STATE_UNAVAILABLE, STATE_UNKNOWN
+    ):
+        return None
+    if zone.hvac_mode == HVAC_MODE_OFF:
+        return False
+    if zone.hvac_action is None:
+        return None
+    return zone.hvac_action == HVAC_ACTION_HEATING
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,20 +137,14 @@ class ZoneCoordinator:
 
         Returns what the readback was, so the coordinator can log or count it.
         """
-        if snapshot is None or not snapshot.exists:
-            zone.feedback_quality = FEEDBACK_UNAVAILABLE
-            return SyncOutcome(
-                kind=SYNC_UNCERTAIN,
-                zone_id=zone.zone_id,
-                value=None,
-                reason_codes=(REASON_ENTITY_UNAVAILABLE,),
-            )
-
-        raw_state = snapshot.state
-        if raw_state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+        if snapshot is None or not snapshot.exists or snapshot.state in (
+            STATE_UNAVAILABLE, STATE_UNKNOWN, None
+        ):
             # Unknown is *not* "no demand" and must never become a written
             # value (design doc 6.1 / 11).
             zone.feedback_quality = FEEDBACK_UNAVAILABLE
+            zone.hvac_action = None
+            zone.hvac_mode = None
             return SyncOutcome(
                 kind=SYNC_UNCERTAIN,
                 zone_id=zone.zone_id,
@@ -141,11 +152,14 @@ class ZoneCoordinator:
                 reason_codes=(REASON_ENTITY_UNAVAILABLE,),
             )
 
-        zone.feedback_quality = FEEDBACK_VALID
-        zone.hvac_action = snapshot.hvac_action
         zone.hvac_mode = snapshot.state
-        if snapshot.current_temperature is not None:
-            zone.current_temperature = snapshot.current_temperature
+        zone.hvac_action = HVAC_ACTION_OFF if snapshot.state == HVAC_MODE_OFF else snapshot.hvac_action
+        zone.feedback_quality = (
+            FEEDBACK_UNCERTAIN
+            if zone.hvac_action in (None, STATE_UNKNOWN, STATE_UNAVAILABLE)
+            else FEEDBACK_VALID
+        )
+        zone.current_temperature = snapshot.current_temperature
 
         value = snapshot.temperature
         if value is None:
@@ -262,7 +276,7 @@ class ZoneCoordinator:
         """
         target = decision.effective
 
-        if not enabled:
+        if not enabled or zone.hvac_mode == HVAC_MODE_OFF:
             return WriteDecision(
                 zone_id=zone.zone_id,
                 entity_id=zone.entity_id,
@@ -271,7 +285,7 @@ class ZoneCoordinator:
                 reason_codes=(*decision.reason_codes, REASON_THROTTLED),
             )
 
-        if zone.feedback_quality == FEEDBACK_UNAVAILABLE:
+        if zone.feedback_quality in (FEEDBACK_UNAVAILABLE, FEEDBACK_UNCERTAIN):
             return WriteDecision(
                 zone_id=zone.zone_id,
                 entity_id=zone.entity_id,

@@ -160,6 +160,8 @@ REASON_COLD_ADJUSTMENT: Final = "cold_adjustment"
 REASON_AUX_LOAD: Final = "aux_load"
 REASON_AUX_LOAD_EXIT: Final = "aux_load_exit"
 REASON_RANGE_CLAMP: Final = "range_clamp"
+REASON_NO_SUPPLY_SLOT: Final = "no_supply_slot"
+REASON_INVALID_CURVE: Final = "invalid_curve"
 REASON_TOLERANCE: Final = "within_tolerance"
 REASON_THROTTLED: Final = "write_throttled"
 REASON_NO_PENDING_ECHO: Final = "no_pending_command"
@@ -441,7 +443,10 @@ DEFAULT_SUPPLY_DESIGN: Final = 45.0
 DEFAULT_SUPPLY_ECO: Final = 40.0
 DEFAULT_SUPPLY_MIN: Final = 35.0
 DEFAULT_SUPPLY_MAX: Final = 55.0
-DEFAULT_WEATHER_FEEDBACK_ENABLED: Final = True
+# New entries always persist this choice. A missing key belongs to a legacy
+# installation which previously used feedback unless explicitly disabled.
+DEFAULT_WEATHER_FEEDBACK_ENABLED: Final = False
+LEGACY_WEATHER_FEEDBACK_ENABLED: Final = True
 DEFAULT_WEATHER_FEEDBACK_MAX_TRIM: Final = 3.0
 DEFAULT_WEATHER_FEEDBACK_COOLDOWN_MINUTES: Final = 60.0
 DEFAULT_WEATHER_FEEDBACK_STEP: Final = 1.0

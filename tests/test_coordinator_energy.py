@@ -506,3 +506,74 @@ async def test_changing_base_c_or_meter_on_reload_isolates_old_state(hass) -> No
     snap_swapped = swapped.energy_snapshot()
     assert snap_swapped["gas_today"] == pytest.approx(2.0, abs=0.01)
     assert snap_swapped["degree_days_today"] > 0.0
+
+
+def test_frequent_events_never_refresh_stale_outdoor_readings(hass):
+    c = with_meter(hass)
+    hass.states.get(c.outdoor_entity).last_updated = T0 - timedelta(hours=3)
+    for i in range(25):
+        c.note_energy(T0 + timedelta(minutes=5*i))
+    snap = c.energy_monitor.snapshot(T0 + timedelta(hours=2))
+    assert snap["degree_days_today"] == snap["coverage_today"] == 0
+    assert snap["coverage_this_month"] == 0
+    assert not snap["month_degree_days_trusted"]
+    assert snap["gas_per_degree_day"] is None
+
+@pytest.mark.parametrize("live_reload", [False, True])
+async def test_new_observation_sources_keep_gas_but_not_old_weather_and_burns(hass, live_reload):
+    from unittest.mock import AsyncMock, patch
+
+    from custom_components.climatepilot.const import CONF_BURNER_STATE_ENTITY
+
+    source = with_meter(hass)
+    source.note_energy(T0)
+    hass.states.async_set(GAS, "1002.0")
+    source.note_energy(T0 + timedelta(minutes=15))
+    source.weather.note_applied(42, T0)
+    hass.states.async_set(source.burner_entity, "Burning")
+    assert source._update_burner_diagnostics(T0)["burning"]
+    assert source.energy_snapshot()["degree_days_today"] > 0
+    saved = source._state_payload()
+    bindings = {
+        CONF_OUTDOOR_TEMP_ENTITY: "sensor.new_outdoor",
+        CONF_BURNER_STATE_ENTITY: "sensor.new_burner",
+    }
+    if live_reload:
+        target = source
+        target.entry.options = {**source.entry.options, **bindings}
+        with patch.object(target, "async_request_refresh", AsyncMock()):
+            await target.async_reconfigure()
+    else:
+        target = with_meter(hass, **bindings)
+        with patch.object(target.store, "async_load", AsyncMock(return_value=saved)):
+            await target._async_restore_state()
+    assert target.weather.last_applied is None
+    assert not target.burner.snapshot(T0)["burning"]
+    snap = target.energy_snapshot()
+    assert snap["gas_today"] == 2
+    assert snap["degree_days_today"] == 0
+    assert snap["month_misaligned"]
+    assert snap["gas_per_degree_day"] is None
+
+async def test_version_one_payload_survives_legacy_fields_round_trip(hass):
+    from unittest.mock import AsyncMock, patch
+
+    from custom_components.climatepilot.const import STORAGE_VERSION
+
+    c = with_meter(hass)
+    c.note_energy(T0)
+    hass.states.async_set(GAS, "1003.0")
+    c.note_energy(T0 + timedelta(minutes=15))
+    await c._async_save_state()
+    saved = await c.store.async_load()
+    assert saved["version"] == STORAGE_VERSION == 1
+    # Older readers keep only the v0.6.0 keys when resaving.
+    saved.pop("sources")
+    for field in ("day_reset", "month_reset", "month_misaligned", "outdoor_entity"):
+        saved["energy"].pop(field)
+    saved["weather"].pop("last_underheat_at")
+    target = with_meter(hass)
+    with patch.object(target.store, "async_load", AsyncMock(return_value=saved)):
+        await target._async_restore_state()
+    assert target.energy_snapshot()["gas_today"] == 3
+    assert not target.energy_snapshot()["month_reset"]

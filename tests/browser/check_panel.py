@@ -8,6 +8,7 @@ fixtures and all network traffic is blocked.
 """
 
 import argparse
+import json
 from datetime import datetime
 from pathlib import Path
 
@@ -202,6 +203,12 @@ def fixture(rooms=None):
             outdoor=6,
             feedback_enabled=True,
             feedback_trim=-1,
+            device_min=40,
+            device_max=82,
+            device_step=1,
+            effective_min=40,
+            effective_max=48,
+            executable_suggested=41,
             weather_curve={
                 "points": [[-20, 48], [-8, 48], [6, 41], [18, 35], [30, 35]],
                 "night": False,
@@ -224,6 +231,7 @@ def fixture(rooms=None):
                 friendly_name=f"{name} 有效目标",
                 summary=f"日程 {target:.1f}℃，当前 {temp:.1f}℃，{status}",  # noqa: RUF001
                 source="schedule",
+                hvac_mode="heat",
                 feedback_quality="valid",
             ),
             f"sensor.cp_{key}_zone_temperature": state(
@@ -286,7 +294,10 @@ def mount(page: Page) -> None:
     }""",
         [history(), settings_fixture()],
     )
-    page.add_script_tag(path=PANEL, type="module")
+    page.add_script_tag(
+        content=PANEL.read_text(encoding="utf-8") + "\nwindow.testSnap = snapSupply;",
+        type="module",
+    )
     page.wait_for_function("!!customElements.get('climatepilot-panel')", timeout=5000)
     render(page, fixture())
 
@@ -300,6 +311,79 @@ def check_layout(page: Page) -> None:
             .map(el => [el.className || el.tagName, el.scrollWidth, el.clientWidth]);
     }""")
     assert not overflow, overflow
+
+
+def check_hardening(page: Page) -> None:
+    """Use the backend step vectors, then exercise degraded data and diagnostics."""
+    vectors = Path(__file__).resolve().parents[1] / "fixtures/supply_steps.json"
+    rows = json.loads(vectors.read_text(encoding="utf-8"))
+    actual = page.evaluate(
+        "rows => rows.map(r => testSnap(r.value, r.low, r.high, r.step, r.origin))", rows
+    )
+    assert actual == [row["expected"] for row in rows], actual
+
+    data = fixture()
+    states = data["states"]
+    states["sensor.cp_living_room_effective_setpoint"]["attributes"]["hvac_mode"] = "off"
+    states["sensor.cp_living_room_comfort_verdict"]["attributes"].update(
+        demand_duty_pct=25, demanding_minutes=360
+    )
+    bedroom = states["sensor.cp_master_bedroom_comfort_verdict"]
+    bedroom["attributes"].update(reason_codes=["below_target_without_demand"], demand_duty_pct=None)
+    states["sensor.cp_master_bedroom_zone_temperature"]["state"] = "19"
+    cycling = states["sensor.cp_cycling_quality"] = state(
+        "poor", quality="valid", includes_dhw=False
+    )
+    states["binary_sensor.cp_short_cycle_alert"] = state("on")
+    month = states["sensor.cp_gas_per_degree_day"] = state(
+        "unknown", coverage_this_month=0.78, month_trusted=False, month_reset=True
+    )
+    supply = states[SUPPLY]["attributes"]
+    supply.update(
+        executable_suggested=40.5, supply_readback_mismatch=True,
+        feedback_blocked_reason="等待采暖燃烧确认",
+    )
+    render(page, data)
+    expect(page.locator(".badge")).to_have_text(["已关闭", "暂无请求"])
+    expect(page.locator(".room").first).to_contain_text("已关闭")
+    expect(page.locator(".room").last).to_contain_text("低于目标·暂无请求")
+    expect(page.locator(".room .good")).to_have_count(0)
+    expect(page.locator(".supply b")).to_have_text("40.5°C")
+    expect(page.locator(".supply")).to_contain_text("回读未确认")
+    analysis = page.locator("details.card")
+    analysis.locator("summary").click()
+    for value in ("25.0% · 360 分钟", "暂无样本", "检测到短循环", "78.0%", "本月表计重置",
+                  "等待采暖燃烧确认"):
+        expect(analysis).to_contain_text(value)
+    check_layout(page)
+
+    cycling["attributes"]["includes_dhw"] = True
+    render(page, data)
+    expect(analysis).to_contain_text("可能包含生活热水")
+    expect(analysis).not_to_contain_text("检测到短循环")
+    supply.update(executable_suggested=None, supply_readback_mismatch=False,
+                  supply_readback_pending=True)
+    month["attributes"]["month_reset"] = False
+    bedroom.update(state("underheating", reason_codes=[]))
+    cycling["attributes"].update(quality="unknown", includes_dhw=False)
+    render(page, data)
+    expect(page.locator(".supply b")).to_have_text("—")
+    expect(page.locator(".supply")).to_contain_text("等待锅炉回读")
+    expect(analysis).to_contain_text("有房间欠温")
+    expect(analysis).to_contain_text("本月样本不足")
+    expect(analysis).to_contain_text("数据不足")
+    expect(analysis).not_to_contain_text("检测到短循环")
+    month["attributes"].update(month_misaligned=True, month_trusted=True, coverage_this_month=1)
+    render(page, data)
+    expect(analysis).to_contain_text("本月统计口径变更")
+    expect(analysis).to_contain_text("下月重新统计")
+    month["attributes"].update(month_misaligned=False, meter_reset_detected=True)
+    month["state"] = "0.75"
+    render(page, data)
+    expect(analysis).to_contain_text("0.75 m³/°C·d")
+    expect(analysis).not_to_contain_text("本月表计重置")
+    analysis.locator("summary").click()
+    render(page, fixture())
 
 
 def check_panel(page: Page, directory: Path | None, name: str) -> None:
@@ -355,6 +439,15 @@ def check_panel(page: Page, directory: Path | None, name: str) -> None:
     expect(chart.locator("circle")).to_be_visible()
     check_layout(page)
     save_preview(page, directory, "weather" if name == "desktop" else "weather-mobile")
+    stale = fixture()
+    attrs = stale["states"][SUPPLY]["attributes"]
+    attrs.update(executable_suggested=None, reason_codes=["no_supply_slot"])
+    render(page, stale)
+    expect(chart).to_contain_text("无可执行档位")
+    stale["states"][SUPPLY]["state"] = "unknown"
+    attrs["reason_codes"] = ["invalid_curve"]
+    render(page, stale)
+    expect(chart).to_contain_text("曲线参数无效")
     stale = fixture()
     stale["states"][SUPPLY]["attributes"]["quality"] = "stale"
     render(page, stale)
@@ -705,27 +798,49 @@ def check_guidance(page: Page, directory: Path | None, name: str) -> None:
     section("weather")
     chart = page.locator(".curve-preview")
     expect(chart.locator("circle")).to_be_visible()
-    expect(chart).to_contain_text("日间建议 41°C")
+    expect(chart).to_contain_text("待核对设备")
+    section("bindings")
+    field("boiler_entity").select_option("climate.boiler")
+    section("weather")
+    expect(chart).to_contain_text("日间曲线 41.0°C")
+    expect(chart.locator("b")).to_have_text("41°C")
+    expect(chart).to_contain_text("室温微调 -1.0°C")
     expect(chart.locator('path[fill="none"]')).to_have_count(2)
     field("supply_design").fill("47")
-    expect(chart).to_contain_text("日间建议 42°C")
+    expect(chart).to_contain_text("日间曲线 42.8°C")
+    expect(chart.locator("b")).to_have_text("43°C")
+    expect(chart).to_contain_text("室温微调 0.0°C")
     field("outdoor_stop").fill("0")
     expect(chart).to_contain_text("需高于")
     expect(chart.locator("circle")).to_have_count(0)
     field("outdoor_stop").fill("10")
+    field("supply_design").fill("39")
+    expect(chart).to_contain_text("不能低于")
+    for key, value in (("supply_design", "40.5"), ("supply_eco", "40.5"),
+                       ("supply_min", "40.2"), ("supply_max", "40.8")):
+        field(key).fill(value)
+    expect(chart).to_contain_text("没有锅炉可用档位")
+    field("supply_max").fill("48")
+    field("supply_min").fill("35")
+    field("supply_eco").fill("40")
     field("supply_design").fill("45")
     field("night_offset").fill("-2")
     updated = fixture()
     attrs = updated["states"][SUPPLY]["attributes"]
     attrs["weather_curve"]["night"] = True
     render(page, updated)
-    expect(chart).to_contain_text("夜间建议 39°C")
+    expect(chart).to_contain_text("夜间曲线 40.0°C")
+    expect(chart.locator("b")).to_have_text("40°C")
+    expect(chart).to_contain_text("室温微调 0.0°C")
     expect(chart.locator("circle")).to_have_css("fill", "rgb(29, 143, 96)")
     field("weather_feedback_enabled").uncheck()
-    expect(chart).to_contain_text("夜间建议 40°C")
-    field("supply_min").fill("40")
+    expect(chart.locator("b")).to_have_text("40°C")
     field("night_offset").fill("-6")
-    expect(chart).to_contain_text("夜间建议 40°C")
+    expect(chart).to_contain_text("夜间曲线 36.0°C")
+    expect(chart.locator("b")).to_have_text("40°C")
+    field("supply_min").fill("40")
+    expect(chart).to_contain_text("夜间曲线 40.0°C")
+    expect(chart.locator("b")).to_have_text("40°C")
     attrs["quality"] = "stale"
     render(page, updated)
     expect(chart).to_contain_text("当前室外读数不可用")
@@ -735,18 +850,33 @@ def check_guidance(page: Page, directory: Path | None, name: str) -> None:
     confirm_click(page, "#reset-defaults", accept=True)
     expect(chart.locator('path[fill="none"]')).to_have_count(1)
     expect(field("weather_mode")).to_have_value("apply")
+    expect(field("weather_feedback_enabled")).not_to_be_checked()
     expect(field("supply_max")).to_have_value("55")
     section("energy")
+    expect(page.locator(".settings")).to_contain_text("本月暂停计算每度日用气量")
     field("degree_day_base_c").fill("17")
     confirm_click(page, "#reset-defaults", accept=True)
     expect(field("degree_day_base_c")).to_have_value("15.5")
     expect(field("gas_meter_entity")).to_have_value("sensor.gas_meter")
     section("zones")
     expect(hints).to_have_attribute("aria-checked", "true")
+    expect(page.locator(".settings")).to_contain_text("每天重复")
     hints.click()
     field("mode").select_option("comfort")
-    field("slots").fill("07:00=21")
     first = page.locator("[data-zone]").first
+    other = page.locator("[data-zone]").last.locator("[name=slots]")
+    original = other.input_value()
+    for label, schedule_text in [
+        ("恒温舒适", "00:00=21"),
+        ("轻度节能", "06:00=21 / 23:00=20"),
+        ("工作日节能", "06:00=21 / 09:00=19.5 / 17:00=21 / 23:00=19.5"),
+    ]:
+        first.get_by_role("button", name=label).click()
+        expect(field("slots")).to_have_value(schedule_text)
+        expect(other).to_have_value(original)
+        expect(field("mode")).to_have_value("comfort")
+    field("slots").fill("07:00=21")
+    expect(first.locator("[data-schedule][aria-pressed=true]")).to_have_count(0)
     expect(first.locator("strong")).to_have_text("客厅地暖")
     expect(first.locator("summary")).to_be_visible()
     expect(field("override_minutes")).to_be_hidden()
@@ -901,6 +1031,7 @@ def check_settings(page: Page, directory: Path | None, name: str) -> None:
     page.locator("#add-zone").click()
     page.locator('select[name="entity_id"]').last.select_option("climate.study")
     page.locator('input[name="name"]').last.fill("书房")
+    page.locator("[data-zone]").last.get_by_role("button", name="轻度节能").click()
     check_layout(page)
 
     # A live HA state change must not reset unsaved input.
@@ -958,6 +1089,7 @@ def check_settings(page: Page, directory: Path | None, name: str) -> None:
     assert zones[-1]["zone_id"] == ""
     assert zones[-1]["entity_id"] == "climate.study"
     assert zones[-1]["name"] == "书房"
+    assert zones[-1]["slots"] == "06:00=21 / 23:00=20"
 
     page.locator("#settings").click()
     expect(probe).to_have_value("sensor.pipe_alt")
@@ -1005,6 +1137,7 @@ def main() -> None:
             errors = []
             page.on("pageerror", lambda error, errors=errors: errors.append(str(error)))
             mount(page)
+            check_hardening(page)
             check_panel(page, args.preview_dir, name)
             page.evaluate("() => { window.historyError = false }")
             check_settings(page, args.preview_dir, name)

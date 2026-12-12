@@ -81,6 +81,7 @@ from .const import (
     REASON_RANGE_CLAMP,
     REASON_VALVE_PREOPEN,
 )
+from .weather_compensator import snap_supply
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,6 +200,17 @@ class HeatSourceStateMachine:
     def capabilities(self) -> BoilerCapabilities | None:
         """The boiler capabilities this machine was built with, if any."""
         return self._capabilities
+
+    def update_capabilities(self, caps: BoilerCapabilities) -> None:
+        """Refresh only the bound device, retaining ownership and all timers."""
+        if self._capabilities is None or caps.entity_id != self._capabilities.entity_id:
+            raise ValueError("Cannot rebind a running heat source")
+        if (
+            caps.semantics_verified != self._capabilities.semantics_verified
+            or caps.min_flow_verified != self._capabilities.min_flow_verified
+        ):
+            raise ValueError("Device observations cannot change verification flags")
+        self._capabilities = caps
 
     @property
     def can_write_supply(self) -> bool:
@@ -600,28 +612,13 @@ class HeatSourceStateMachine:
             return None, ()
 
         caps = self._capabilities
-        if caps is None:
+        if caps is None or caps.min_temp is None or caps.max_temp is None:
             return None, ()
-
-        reasons: list[str] = []
-        if caps.min_temp is not None and value < caps.min_temp:
-            value = caps.min_temp
-            reasons.append(REASON_RANGE_CLAMP)
-        if caps.max_temp is not None and value > caps.max_temp:
-            value = caps.max_temp
-            reasons.append(REASON_RANGE_CLAMP)
-
-        step = caps.target_step or 0.0
-        if step > 0:
-            value = round(value / step) * step
-            # Re-clamp: snapping must not escape the device range.
-            if caps.min_temp is not None:
-                value = max(caps.min_temp, value)
-            if caps.max_temp is not None:
-                value = min(caps.max_temp, value)
-            value = round(value, 3)
-
-        return value, tuple(reasons)
+        target = snap_supply(
+            value, caps.min_temp, caps.max_temp, caps.target_step, origin=caps.min_temp
+        )
+        clamped = not caps.min_temp <= value <= caps.max_temp
+        return target, (REASON_RANGE_CLAMP,) if clamped else ()
 
     def _elapsed_since(self, start: datetime | None, now: datetime) -> float:
         if start is None:

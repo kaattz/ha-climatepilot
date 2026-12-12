@@ -113,6 +113,8 @@ def explain_supply(
         text += f" = {target:.1f}℃"
     if boiler_min_temp is not None and target <= boiler_min_temp:
         text += f"（受锅炉下限 {boiler_min_temp:g}℃ 限制）"
+    if compensation.executable_suggested is not None:
+        text += f" → 可设 {compensation.executable_suggested:g}℃"
     if c.REASON_FEEDBACK_CONFLICT in compensation.reason_codes:
         text += "，房间冷热冲突，冻结微调"
     if boiler_supply is not None:
@@ -134,6 +136,8 @@ def explain_supply(
 
 def explain_zone(zone: ZoneState, decision: SetpointDecision | None, *, demanding: bool) -> str:
     """Describe the selected setpoint separately from actual room feedback."""
+    if zone.hvac_mode == c.HVAC_MODE_OFF:
+        return "温控器已关闭，暂停该区调节与舒适统计"
     if decision is None:
         return "等待首次房间评估"
     target = decision.effective

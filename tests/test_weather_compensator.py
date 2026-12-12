@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 import inspect
+import json
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -424,3 +425,138 @@ def test_room_feedback_persistence_resets_and_stale():
     assert disabled.feedback_trim == 0
     restored.restore({"feedback_trim": 12})
     assert restored.feedback_trim == 3
+
+
+@pytest.mark.parametrize(
+    "case", json.loads((Path(__file__).parent / "fixtures/supply_steps.json").read_text())
+)
+def test_supply_steps_shared_with_panel(case):
+    assert (
+        wc.snap_supply(
+            case["value"], case["low"], case["high"], case["step"], origin=case["origin"]
+        )
+        == case["expected"]
+    )
+
+
+DEVICE = {"device_min": 40, "device_max": 48, "device_step": 1}
+
+
+def test_executable_step_drives_hysteresis():
+    engine = compensator(min_interval=0)
+    engine.note_applied(42, T0)
+    result = engine.evaluate(reading(7.5), T0, **DEVICE)
+    assert result.raw_suggested == result.suggested == 42.5
+    assert result.executable_suggested == 43 and result.should_apply
+    assert (result.effective_min, result.effective_max) == (40, 48)
+    engine.note_applied(43, T0)
+    assert not engine.evaluate(reading(7.5), T0, **DEVICE).should_apply
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        {**DEVICE, "device_min": 56},
+        {**DEVICE, "device_max": 34},
+        {**DEVICE, "device_step": 0},
+        {**DEVICE, "device_step": float("nan")},
+        {**DEVICE, "device_min": float("nan")},
+        {**DEVICE, "device_max": None},
+    ],
+)
+def test_unusable_supply_range_cannot_write_or_learn(device):
+    result = compensator(feedback_enabled=True).evaluate(
+        reading(0), T0, underheating_zones=1, **device
+    )
+    assert result.executable_suggested is None and not result.should_apply
+    assert wc.REASON_NO_SUPPLY_SLOT in result.reason_codes
+    assert result.feedback_trim == 0
+
+
+def test_supply_limits_with_no_legal_step():
+    engine = compensator(feedback_enabled=True)
+    engine.curve = dataclasses.replace(CURVE, supply_min=40.2, supply_max=40.8)
+    result = engine.evaluate(reading(13.5), T0, underheating_zones=1, **DEVICE)
+    assert not result.should_apply and result.executable_suggested is None
+    assert result.feedback_trim == 0
+
+
+def test_legacy_reverse_slope_does_not_authorise_startup_or_feedback():
+    config = {**CURVE.to_dict(), "supply_design": 40, "supply_eco": 45}
+    engine = WeatherCompensator(
+        WeatherCurve.from_dict(config), mode=WEATHER_MODE_APPLY, feedback_enabled=True
+    )
+    result = engine.evaluate(reading(3), T0, **DEVICE, underheating_zones=1)
+    assert result.outdoor == 3 and result.quality == FEEDBACK_VALID
+    assert result.executable_suggested is None and result.suggested is None
+    assert result.reason_codes == (wc.REASON_INVALID_CURVE,)
+    assert result.feedback_trim == 0 and not result.should_apply
+
+
+@pytest.mark.parametrize(("outdoor", "under", "over", "limit"), [(14, 0, 1, 40), (-8, 1, 0, 48)])
+def test_feedback_saturation_never_accumulates_outward(outdoor, under, over, limit):
+    engine = compensator(feedback_enabled=True)
+    for hour in range(5):
+        now = T0 + timedelta(hours=hour)
+        result = engine.evaluate(
+            reading(outdoor, now), now, underheating_zones=under, overheating_zones=over, **DEVICE
+        )
+        assert result.feedback_trim == 0 and result.executable_suggested == limit
+        assert result.at_floor == bool(over) and result.at_ceiling == bool(under)
+    recovered = engine.evaluate(reading(6, now), now, **DEVICE)
+    assert recovered.executable_suggested == 43
+    inward = engine.evaluate(
+        reading(outdoor, now), now, underheating_zones=over, overheating_zones=under, **DEVICE
+    )
+    assert inward.feedback_trim == over - under
+
+
+@pytest.mark.parametrize(("mode", "allowed"), [("apply", False), ("suggest", True)])
+def test_disallowed_feedback_is_frozen(mode, allowed):
+    engine = compensator(feedback_enabled=True, mode=mode)
+    for hour in range(7):
+        now = T0 + timedelta(hours=hour)
+        result = engine.evaluate(
+            reading(6, now), now, overheating_zones=1, feedback_allowed=allowed
+        )
+        assert result.feedback_trim == 0
+    assert engine.snapshot()["last_trim_at"] is None
+
+
+def test_positive_feedback_decays_once_per_day_and_survives_reload():
+    engine = compensator(feedback_enabled=True)
+    for hour in (0, 1):
+        now = T0 + timedelta(hours=hour)
+        engine.evaluate(reading(6, now), now, underheating_zones=1)
+    assert engine.feedback_trim == 2
+    # A fresh cold sample during cooldown must also postpone decay.
+    cold = now + timedelta(minutes=5)
+    engine.evaluate(reading(6, cold), cold, underheating_zones=1)
+    saved = engine.snapshot()
+    assert saved["last_underheat_at"] == cold.isoformat()
+    for hours, expected in [(23.99, 2), (24, 1), (25, 1), (47, 1), (48, 0), (72, 0)]:
+        engine = compensator(feedback_enabled=True)
+        engine.restore(saved)
+        at = cold + timedelta(hours=hours)
+        assert engine.evaluate(reading(6, at), at).feedback_trim == expected
+        saved = engine.snapshot()
+
+
+def test_legacy_positive_trim_waits_for_an_eligible_cycle_to_decay():
+    engine = compensator(feedback_enabled=True)
+    engine.restore({"feedback_trim": 2, "last_trim_at": T0.isoformat()})
+    now = T0 + timedelta(hours=36)
+    before = engine.snapshot()
+    engine.evaluate(reading(6, now), now, feedback_allowed=False)
+    assert engine.feedback_trim == 2
+    assert engine.snapshot()["last_trim_at"] == before["last_trim_at"]
+    assert engine.evaluate(reading(6, now), now).feedback_trim == 1
+
+
+def test_valid_outdoor_never_updates_weather_state():
+    engine = compensator(stale_after=90)
+    before = engine.snapshot()
+    assert engine.valid_outdoor(reading(6), T0 + timedelta(minutes=90)) == 6
+    assert engine.valid_outdoor(reading(6), T0 + timedelta(minutes=91)) is None
+    assert engine.valid_outdoor(reading(float("nan")), T0) is None
+    assert engine.snapshot() == before

@@ -714,15 +714,33 @@ def test_unrecognised_token_holds_an_ongoing_burn() -> None:
     assert snap["current_duration"] == pytest.approx(600.0)
 
 
-def test_unrecognised_token_in_a_known_circuit_is_attributed_to_that_circuit() -> None:
-    """On the space-heating sensor, "something is burning" IS space heating."""
-    heating = BurnerStats(circuit=CIRCUIT_HEATING)
-    heating.note_state("0x51f", T0)
-    assert heating.snapshot(T0 + timedelta(seconds=600))["kind"] == KIND_HEATING
+@pytest.mark.parametrize("circuit", [CIRCUIT_HEATING, CIRCUIT_DHW])
+@pytest.mark.parametrize("token", ["0x51f", "pre_purge", "post_circulation", "34"])
+def test_unrecognised_token_on_known_circuit_still_lacks_evidence(circuit, token):
+    stats = BurnerStats(circuit=circuit)
+    stats.note_state(token, T0)
+    snapshot = stats.snapshot(T0 + timedelta(seconds=600))
+    assert not snapshot["state_known"] and not snapshot["burning"]
+    assert snapshot["kind"] is None and snapshot["starts_24h"] == 0
 
-    dhw = BurnerStats(circuit=CIRCUIT_DHW)
-    dhw.note_state("0x51f", T0)
-    assert dhw.snapshot(T0 + timedelta(seconds=600))["kind"] == KIND_DHW
+
+@pytest.mark.parametrize("recovery", ["Standby", "Burning"])
+def test_long_dropout_discards_uncertain_interval_across_reload(recovery):
+    stats = BurnerStats(circuit=CIRCUIT_HEATING)
+    stats.note_state("Burning", T0)
+    stats.note_state("unavailable", T0 + timedelta(seconds=60))
+    restored = BurnerStats(circuit=CIRCUIT_HEATING)
+    restored.restore(stats.snapshot_persist(T0 + timedelta(minutes=10)))
+    restored.note_state("unknown", T0 + timedelta(minutes=12))
+    snapshot = restored.snapshot(T0 + timedelta(minutes=16))
+    assert not snapshot["state_known"] and not snapshot["burning"]
+    assert snapshot["current_duration"] is None
+    restored.note_state(recovery, T0 + timedelta(minutes=20))
+    restored.note_state("Standby", T0 + timedelta(minutes=21))
+    settled = restored.snapshot(T0 + timedelta(minutes=22))
+    assert settled["last_duration"] is None
+    assert settled["starts_24h"] == 1
+    assert sum(settled["histogram_heating"].values()) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -814,10 +832,9 @@ def test_rinnai_error_is_not_a_burn_on_either_circuit() -> None:
         # Shared spelling with no circuit: burning, but honestly unattributed.
         ("Heating Water", None, (True, KIND_UNKNOWN, True)),
         ("Burning", None, (True, KIND_UNKNOWN, True)),
-        # A closed, specific vocabulary: an unseen token on a known circuit is a
-        # burn on that circuit rather than a silent "no data" on every refresh.
-        ("some-future-token", CIRCUIT_HEATING, (True, KIND_HEATING, True)),
-        ("some-future-token", CIRCUIT_DHW, (True, KIND_DHW, True)),
+        # Circuit identity only resolves a known flame signal.
+        ("some-future-token", CIRCUIT_HEATING, (False, None, False)),
+        ("some-future-token", CIRCUIT_DHW, (False, None, False)),
         ("some-future-token", None, (False, None, False)),
     ],
 )

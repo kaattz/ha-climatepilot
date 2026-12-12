@@ -624,3 +624,30 @@ def test_the_engine_does_not_import_home_assistant() -> None:
     assert "from homeassistant" not in source
     assert "import homeassistant" not in source
     assert "datetime.now()" not in source, "time must arrive through the `now` argument"
+
+
+def test_monthly_coverage_and_reset_are_scoped_and_persisted():
+    monitor = EnergyMonitor(base_c=BASE)
+    midnight = at(2026, 1, 15, 0, 0)
+    for i in range(5):
+        monitor.note(midnight + timedelta(minutes=15*i), outdoor_temp=5, gas_total=100+i)
+    now = midnight + timedelta(hours=1)
+    snap = monitor.snapshot(now)
+    assert snap["degree_days_trusted"]
+    assert not snap["month_degree_days_trusted"]
+    assert snap["coverage_this_month"] == pytest.approx(1/337, abs=0.001)
+    monitor.note(now + timedelta(minutes=15), outdoor_temp=5, gas_total=1)
+    clone = EnergyMonitor(base_c=BASE)
+    clone.restore(monitor.snapshot_persist())
+    clone.note(now + timedelta(minutes=30), outdoor_temp=5, gas_total=2)
+    snap = clone.snapshot(now + timedelta(minutes=30))
+    assert snap["day_reset"] and snap["month_reset"]
+    assert snap["gas_per_degree_day"] is None
+    clone.note(at(2026, 1, 16, 0, 0), outdoor_temp=5, gas_total=3)
+    snap = clone.snapshot(at(2026, 1, 16, 0, 0))
+    assert not snap["day_reset"] and snap["month_reset"]
+    clone.note(at(2026, 2, 1, 0, 0), outdoor_temp=5, gas_total=4)
+    clone.note(at(2026, 2, 1, 0, 15), outdoor_temp=5, gas_total=5)
+    snap = clone.snapshot(at(2026, 2, 1, 0, 15))
+    assert not snap["month_reset"] and snap["month_degree_days_trusted"]
+    assert snap["gas_per_degree_day"] is not None

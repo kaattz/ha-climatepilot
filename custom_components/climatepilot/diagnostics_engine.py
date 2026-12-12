@@ -151,8 +151,7 @@ def classify_burner_state(
     """Classify a raw burner state.
 
     Returns ``(burning, kind, known)``. ``known`` is False when the reading
-    carries no information (``unknown``/``unavailable``/``None``), in which case
-    ``burning`` mirrors the previous state and the caller must hold the burn.
+    carries no information. Only the caller can bridge a brief loss of signal.
 
     ``circuit`` disambiguates tokens that depend on *which* sensor produced
     them. The Rinnai REB-A2747FF-CH reports ``Burning``/``Heating Water`` on both
@@ -169,13 +168,7 @@ def classify_burner_state(
        a user is expected to act on;
     3. explicit heating / DHW / off vocabularies;
     4. generic "something is burning" tokens -> attributed through ``circuit``;
-    5. **any other token on a pin-down circuit** -> a burn on that circuit. That
-       sensor's vocabulary is closed and specific, so a string we have not seen
-       is far more likely a burning state added by a firmware revision than a
-       reading that means "off"; treating it as *unknown* would silently switch
-       the whole quality-grading feature off on vocabulary drift.
-    6. any other token with **no** circuit -> *unknown*, hold. There is nothing
-       to attribute it to, and guessing "burning" would fabricate an ignition.
+    5. any other token -> *unknown*, even on a dedicated circuit.
     """
     if state is None:
         return False, None, False
@@ -195,10 +188,6 @@ def classify_burner_state(
     if text in _GENERIC_ON_STATES:
         # Something is burning; only the circuit tells us what.
         return True, _circuit_kind(circuit) or KIND_UNKNOWN, True
-    # Unrecognised token: only a known circuit gives it a meaning.
-    kind = _circuit_kind(circuit)
-    if kind is not None:
-        return True, kind, True
     return False, None, False
 
 
@@ -249,6 +238,8 @@ class BurnerStats:
         self._burning = False
         self._kind: str | None = None
         self._unknown = False
+        self._unknown_since: datetime | None = None
+        self._incomplete = False
         self._error = False
         self._burn_start: datetime | None = None
 
@@ -278,6 +269,7 @@ class BurnerStats:
         lets a demand-less ignition be recognised.
         """
         self._last_now = now
+        self._expire_unknown_burn(now)
         burning, kind, known = classify_burner_state(state, circuit=self._circuit)
         self._state = state
         self._error = is_error_state(state)
@@ -287,9 +279,18 @@ class BurnerStats:
             # either: hold the burn rather than inventing a flame-off (or, worse,
             # an ignition).
             self._unknown = True
+            self._unknown_since = self._unknown_since or now
             return
 
         self._unknown = False
+        self._unknown_since = None
+        if self._incomplete:
+            # The feed returned mid-burn. Its start is unknowable, so do not
+            # count an ignition or a completed interval until the next edge.
+            self._burning = burning
+            self._kind = kind
+            self._incomplete = burning
+            return
         if burning and not self._burning:
             self._open_burn(kind or KIND_UNKNOWN, now)
         elif burning and self._burning:
@@ -310,6 +311,7 @@ class BurnerStats:
     def snapshot(self, now: datetime) -> dict[str, Any]:
         """Return the diagnostic snapshot for ``now``."""
         self._last_now = now
+        self._expire_unknown_burn(now)
         self._prune(now)
 
         win = timedelta(seconds=self._short_cycle_window)
@@ -481,6 +483,8 @@ class BurnerStats:
         self._burning = bool(payload.get("burning", False))
         self._kind = payload.get("kind")
         self._unknown = bool(payload.get("unknown", False))
+        self._unknown_since = _opt_dt(payload.get("unknown_since")) if self._unknown else None
+        self._incomplete = bool(payload.get("incomplete", False))
         # V0.1 payloads have no "error" key: re-derive it from the last state so
         # an upgrade does not forget that the boiler was faulted.
         self._error = (
@@ -489,7 +493,7 @@ class BurnerStats:
             else is_error_state(payload.get("state"))
         )
         self._burn_start = _opt_dt(payload.get("burn_start"))
-        if self._burning and self._burn_start is None:
+        if self._burning and self._burn_start is None and not self._incomplete:
             # Inconsistent payload: never keep an unbounded open burn.
             self._burning = False
             self._kind = None
@@ -507,6 +511,8 @@ class BurnerStats:
         self._starts_total = _opt_int(payload.get("starts_total")) or 0
         self._demand_active = bool(payload.get("demand_active", False))
         self._last_now = _opt_dt(payload.get("last_now"))
+        if self._unknown and self._unknown_since is None:
+            self._unknown_since = self._last_now or self._burn_start
 
         self._starts = _events(payload.get("starts"))
         self._cycles = _cycles(payload.get("cycles"))
@@ -517,6 +523,13 @@ class BurnerStats:
     # ------------------------------------------------------------------
     # Internals
     # ------------------------------------------------------------------
+    def _expire_unknown_burn(self, now: datetime) -> None:
+        if self._burning and self._unknown_since and now - self._unknown_since >= timedelta(minutes=15):
+            self._burning = False
+            self._kind = None
+            self._burn_start = None
+            self._incomplete = True
+
     def _open_burn(self, kind: str, now: datetime) -> None:
         self._burning = True
         self._kind = kind
@@ -578,6 +591,8 @@ class BurnerStats:
             "burning": self._burning,
             "kind": self._kind,
             "unknown": self._unknown,
+            "unknown_since": _dump_dt(self._unknown_since),
+            "incomplete": self._incomplete,
             "error": self._error,
             "burn_start": _dump_dt(self._burn_start),
             "last_duration": self._last_duration,

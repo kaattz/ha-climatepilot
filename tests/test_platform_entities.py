@@ -257,6 +257,9 @@ class FakeCompensation:
     ) -> None:
         self.suggested = suggested
         self.base_suggested = 43.5
+        self.executable_suggested = None
+        self.effective_min = self.effective_max = None
+        self.at_floor = self.at_ceiling = False
         self.feedback_trim = -1.0
         self.outdoor = outdoor
         self.quality = quality
@@ -666,6 +669,8 @@ class FakeCoordinator:
         }
         self.state_machine = FakeStateMachine(capabilities)
         self.weather = FakeWeather()
+        self.supply_readback_pending = self.supply_readback_mismatch = False
+        self.feedback_blocked_reason = self.last_commanded_supply = None
         self.weather_night = False
         self.last_update_success = True
 
@@ -1776,7 +1781,7 @@ def test_supply_sensor_includes_feedback_context() -> None:
 )
 def test_weather_curve_tracks_real_suggestion_and_clipping(night, outdoor, trim):
     curve = WeatherCurve(outdoor_stop=9, supply_min=40, supply_max=48, night_offset=-1.5)
-    engine = WeatherCompensator(curve, feedback_enabled=True)
+    engine = WeatherCompensator(curve, mode="apply", feedback_enabled=True)
     result = engine.evaluate(
         WeatherReading(outdoor, T0, FEEDBACK_VALID),
         T0,
@@ -3321,3 +3326,15 @@ class TestServicesWithRealRegistry:
             coordinator.async_reassess.assert_awaited_once_with()
         finally:
             package.ClimatePilotCoordinator = original
+
+def test_supply_number_offers_only_executable_steps():
+    caps = SimpleNamespace(min_temp=39.5, max_temp=76, target_step=1)
+    result = FakeCompensation(suggested=42.2)
+    result.executable_suggested = 42.5
+    c = FakeCoordinator(compensation=result, capabilities=caps)
+    c.weather.last_applied = None
+    c.weather.curve = WeatherCurve(supply_min=40, supply_max=55)
+    entity = SupplyTemperatureOverrideNumber(c)
+    assert (entity.native_min_value, entity.native_max_value) == (40.5, 54.5)
+    assert entity.native_step == 1
+    assert entity.native_value == 42.5

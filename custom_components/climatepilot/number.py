@@ -23,6 +23,7 @@ from .const import (
     DEFAULT_SUPPLY_MIN,
     DOMAIN,
 )
+from .weather_compensator import snap_supply
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from homeassistant.config_entries import ConfigEntry
@@ -38,7 +39,6 @@ class SupplyTemperatureOverrideNumber(ClimatePilotDiagnosticEntity, NumberEntity
     _attr_device_class = NumberDeviceClass.TEMPERATURE
     _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
     _attr_mode = NumberMode.BOX
-    _attr_native_step = 0.5
     _attr_suggested_display_precision = 1
 
     def __init__(self, coordinator: ClimatePilotCoordinator) -> None:
@@ -46,8 +46,13 @@ class SupplyTemperatureOverrideNumber(ClimatePilotDiagnosticEntity, NumberEntity
         self._attr_translation_key = "supply_temperature_override"
 
     @property
+    def native_step(self) -> float:
+        caps = self.coordinator.state_machine.capabilities
+        return caps.target_step if caps and caps.target_step > 0 else 0.5
+
+    @property
     def _limits(self) -> tuple[float, float]:
-        """Prefer the heat source's real limits over the built-in defaults."""
+        """Expose legal boiler steps inside the configured supply range."""
         capabilities = self.coordinator.state_machine.capabilities
         minimum = DEFAULT_SUPPLY_MIN
         maximum = DEFAULT_SUPPLY_MAX
@@ -58,6 +63,14 @@ class SupplyTemperatureOverrideNumber(ClimatePilotDiagnosticEntity, NumberEntity
                 maximum = capabilities.max_temp
         if maximum <= minimum:
             return DEFAULT_SUPPLY_MIN, DEFAULT_SUPPLY_MAX
+        step = getattr(capabilities, "target_step", None)
+        if step and capabilities.min_temp is not None and capabilities.max_temp is not None:
+            curve = self.coordinator.weather.curve
+            low, high = max(curve.supply_min, minimum), min(curve.supply_max, maximum)
+            first = snap_supply(low, low, high, step, origin=minimum)
+            last = snap_supply(high, low, high, step, origin=minimum)
+            if first is not None and last is not None:
+                return first, last
         return minimum, maximum
 
     @property
@@ -80,7 +93,7 @@ class SupplyTemperatureOverrideNumber(ClimatePilotDiagnosticEntity, NumberEntity
         if applied is not None:
             return applied
         compensation = self.coordinator.compensation
-        return None if compensation is None else compensation.suggested
+        return None if compensation is None else compensation.executable_suggested
 
     async def async_set_native_value(self, value: float) -> None:
         await self.coordinator.async_set_supply_temperature(value)

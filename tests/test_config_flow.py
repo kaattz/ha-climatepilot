@@ -644,7 +644,7 @@ def test_full_wizard_creates_a_complete_entry() -> None:
     assert options[CONF_OUTDOOR_TEMP_ENTITY] == OUTDOOR
     assert options[CONF_CONTROL_MODE] == CONTROL_MODE_OBSERVE
     assert options[CONF_WEATHER_MODE] == WEATHER_MODE_SUGGEST
-    assert options[CONF_WEATHER_FEEDBACK_ENABLED] is True
+    assert options[CONF_WEATHER_FEEDBACK_ENABLED] is False
     assert options[CONF_WEATHER_FEEDBACK_MAX_TRIM] == 3.0
     assert options[CONF_VERIFY_HEATING_ONLY] is False
     assert options[CONF_VERIFY_SUPPLY_TEMP] is False
@@ -669,7 +669,7 @@ def test_weather_defaults_follow_all_three_attestations(missing: str | None) -> 
     assert options[CONF_WEATHER_MODE] == (
         WEATHER_MODE_APPLY if missing is None else WEATHER_MODE_SUGGEST
     )
-    assert options[CONF_WEATHER_FEEDBACK_ENABLED] is True
+    assert options[CONF_WEATHER_FEEDBACK_ENABLED] is False
     assert options[CONF_WEATHER_FEEDBACK_MAX_TRIM] == 3.0
     assert options[CONF_WEATHER_CURVE][CONF_CURVE_NIGHT_OFFSET] == -1.5
 

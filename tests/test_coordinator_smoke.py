@@ -1062,15 +1062,182 @@ async def test_feedback_uses_same_cycle_comfort_and_freezes_on_conflict(hass):
         REASON_FEEDBACK_CONFLICT,
     )
 
-    c, _ = build(hass)
+    # Match the initial room readbacks. Changing them after setup is a manual override.
+    zones = full_options()[CONF_ZONES]
+    for zone in zones:
+        zone["schedule"]["slots"][0]["setpoint"] = 19.0
+    c = verified_controller(hass, **{CONF_ZONES: zones})
+    set_state(hass, BURNER, "Burning")
+    set_state(hass, BOILER, "heat", {**hass.states.get(BOILER).attributes, "temperature": 41})
     cold = SimpleNamespace(verdict=COMFORT_UNDERHEATING)
-    hot = SimpleNamespace(verdict=COMFORT_OVERHEATING)
+    hot = SimpleNamespace(
+        verdict=COMFORT_OVERHEATING, advice="lower_supply_temperature", last_demand_at=T0
+    )
     with patch.object(
         c.comfort_analyser, "verdicts", return_value={"living_room": hot}
     ) as verdicts:
         await run_cycle(c)
+        assert c.feedback_blocked_reason is None
         assert c.compensation.feedback_trim == -1
         verdicts.return_value = {"living_room": hot, "master_bedroom": cold}
         await run_cycle(c, T0 + timedelta(hours=1))
     assert c.compensation.feedback_trim == -1
     assert REASON_FEEDBACK_CONFLICT in c.compensation.reason_codes
+
+
+def verified_controller(hass, **extra):
+    coordinator, _ = build(
+        hass,
+        **{
+            CONF_VERIFY_HEATING_ONLY: True,
+            CONF_VERIFY_SUPPLY_TEMP: True,
+            CONF_VERIFY_MIN_FLOW: True,
+            CONF_CONTROL_MODE: CONTROL_MODE_COORDINATE,
+            **extra,
+        },
+    )
+    coordinator._started_at = T0 - timedelta(hours=1)
+    pin_clock(coordinator)
+    return coordinator
+
+
+async def test_late_boiler_and_live_step_recovery(hass):
+    options = full_options(
+        verify_set_hvac_mode_heating_only=True,
+        verify_set_temperature_is_supply=True,
+        verify_min_flow_hydraulics=True,
+        control_mode="coordinate",
+    )
+    c = ClimatePilotCoordinator(hass, make_entry(options))
+    c._started_at = T0 - timedelta(hours=1)
+    pin_clock(c)
+    install_entities(hass)
+    attrs = dict(hass.states.get(BOILER).attributes)
+    set_state(hass, BOILER, "off", {"temperature": 52})
+    await run_cycle(c)
+    await c.async_set_supply_temperature(34)
+    assert not [d for _, d in calls_to(hass, "climate") if d["entity_id"] == BOILER]
+    assert c.compensation.executable_suggested is None
+    set_state(hass, BOILER, "off", {**attrs, "temperature": 52})
+    set_state(hass, OUTDOOR, "20")
+    for sec in (1, 61, 241):
+        await run_cycle(c, T0 + timedelta(seconds=sec))
+    assert c.state_machine.capabilities.min_temp == 40
+    assert c.compensation.executable_suggested == 40
+    assert c.state_machine.heat_requested
+    assert any(
+        d.get("temperature") == 40 for _, d in calls_to(hass, "climate") if d["entity_id"] == BOILER
+    )
+    set_state(hass, BOILER, "heat", {**attrs, "target_temp_step": 2})
+    await run_cycle(c, T0 + timedelta(seconds=242))
+    assert c.state_machine.capabilities.target_step == 2
+    assert c.state_machine.heat_requested
+
+
+async def test_supply_command_readback_and_external_change(hass):
+    c = verified_controller(hass)
+    await c.async_set_supply_temperature(42.5)
+    assert c.supply_readback_pending
+    await c.async_set_supply_temperature(43)
+    assert len(calls_to(hass, "climate")) == 1
+    assert c.weather.last_applied is None
+    assert 180 <= c._next_wakeup_delay(T0) < 182
+    assert calls_to(hass, "climate")[-1][1]["temperature"] == 43
+    attrs = dict(hass.states.get(BOILER).attributes)
+    set_state(hass, BOILER, "heat", {**attrs, "temperature": 43})
+    await run_cycle(c, T0 + timedelta(seconds=15))
+    assert c.weather.last_applied == 43
+    assert not c.supply_readback_pending
+    set_state(hass, BOILER, "heat", {**attrs, "temperature": 49})
+    await run_cycle(c, T0 + timedelta(hours=1))
+    assert c.supply_readback_mismatch
+    assert "回读" in c.supply_summary
+    assert len([d for _, d in calls_to(hass, "climate") if d["entity_id"] == BOILER]) == 1
+
+
+@pytest.mark.parametrize("reading", [40, None])
+async def test_unconfirmed_supply_never_repeats_or_blocks_safety_revoke(hass, reading):
+    c = verified_controller(hass)
+    await c.async_set_supply_temperature(46)
+    attrs = dict(hass.states.get(BOILER).attributes)
+    set_state(hass, BOILER, "heat", {**attrs, "temperature": reading})
+    for sec in (1, 90, 180, 3600):
+        await run_cycle(c, T0 + timedelta(seconds=sec))
+    assert c.weather.last_applied is None
+    assert c.supply_readback_mismatch
+    assert ("不可用" if reading is None else "不一致") in c.supply_summary
+    assert len([d for _, d in calls_to(hass, "climate") if d["entity_id"] == BOILER]) == 1
+    await c.async_set_supply_temperature(44)
+    assert c.supply_readback_pending and not c.supply_readback_mismatch
+    set_state(hass, BOILER, "heat", {**attrs, "temperature": 44})
+    await run_cycle(c, T0 + timedelta(seconds=3610))
+    assert c.weather.last_applied == 44
+
+
+async def test_invalid_slots_block_new_request_bypass(hass):
+    curve = {**full_options()[CONF_WEATHER_CURVE], "supply_min": 40.2, "supply_max": 40.8}
+    c = verified_controller(hass, weather_curve=curve)
+    attrs = dict(hass.states.get(BOILER).attributes)
+    set_state(hass, BOILER, "off", {**attrs, "temperature": 52})
+    for sec in (0, 60, 240, 270):
+        await run_cycle(c, T0 + timedelta(seconds=sec))
+    await c.async_set_supply_temperature(40.5)
+    assert not [d for _, d in calls_to(hass, "climate") if d["entity_id"] == BOILER]
+    assert not c.state_machine.heat_requested
+    assert "档位" in c.supply_summary
+
+
+@pytest.mark.parametrize(
+    ("mode", "weather", "state"),
+    [
+        ("observe", "apply", "Burning"),
+        ("paused", "apply", "Burning"),
+        ("coordinate", "suggest", "Burning"),
+        ("coordinate", "apply", "Standby"),
+        ("coordinate", "apply", "unavailable"),
+    ],
+)
+async def test_feedback_frozen_without_control_and_credible_heat(hass, mode, weather, state):
+    from types import SimpleNamespace
+
+    c = verified_controller(hass, control_mode=mode, weather_mode=weather)
+    set_state(hass, BURNER, state)
+    hot = SimpleNamespace(verdict="overheating", advice="lower_supply_temperature", last_demand_at=T0)
+    with patch.object(c.comfort_analyser, "verdicts", return_value={"living_room": hot}):
+        for hour in range(7):
+            at = T0 + timedelta(hours=hour)
+            hass.states.get(OUTDOOR).last_updated = at
+            hot.last_demand_at = at
+            await run_cycle(c, at)
+            assert c.compensation.feedback_trim == 0
+            assert c.feedback_blocked_reason
+
+async def test_mismatch_allows_revoke_of_owned_request(hass):
+    c = verified_controller(hass)
+    attrs = {**hass.states.get(BOILER).attributes, "temperature": 52}
+    set_state(hass, BOILER, "off", attrs)
+    for sec in (0, 60, 240):
+        await run_cycle(c, T0 + timedelta(seconds=sec))
+    assert c.supply_readback_pending and c.state_machine.heat_requested
+    set_state(hass, BOILER, "heat", attrs)
+    hass._climatepilot_calls.clear()
+    c.control_mode = "paused"
+    await run_cycle(c, T0 + timedelta(seconds=430))
+    assert c.supply_readback_mismatch and not c.state_machine.heat_requested
+    commands = [d for _, d in calls_to(hass, "climate") if d["entity_id"] == BOILER]
+    assert [d.get("hvac_mode") for d in commands] == ["off"]
+
+
+async def test_recent_schedule_reduction_does_not_lower_supply(hass):
+    from types import SimpleNamespace
+
+    zones = full_options()[CONF_ZONES]
+    for room in zones:
+        room["schedule"]["slots"].append({"at": "18:45:00", "setpoint": 19, "days": []})
+    c = verified_controller(hass, zones=zones)
+    set_state(hass, BURNER, "Burning")
+    hot = SimpleNamespace(verdict="overheating", advice="lower_supply_temperature", last_demand_at=T0)
+    with patch.object(c.comfort_analyser, "verdicts", return_value={"living_room": hot}):
+        await run_cycle(c)
+    assert c.compensation.feedback_trim == 0
+    assert c.feedback_blocked_reason

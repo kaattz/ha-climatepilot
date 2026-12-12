@@ -787,6 +787,7 @@ def test_condensing_uses_only_burning_samples() -> None:
             active_zones=1,
             now=T0 + timedelta(seconds=index * 30),
         )
+    assert stats.report(T0 + timedelta(seconds=120)).condensing == CONDENSING_UNLIKELY
     # Then one settled, non-burning sample with a cold return.
     stats.note(
         supply=40.0,
@@ -796,7 +797,25 @@ def test_condensing_uses_only_burning_samples() -> None:
         now=T0 + timedelta(seconds=150),
     )
     report = stats.report(T0 + timedelta(seconds=150))
-    assert report.condensing == CONDENSING_UNLIKELY
+    assert report.condensing == CONDENSING_UNKNOWN
+
+
+@pytest.mark.parametrize(("burning", "active"), [(True, 0), (False, 1), (False, 0)])
+def test_stopped_heat_or_no_demand_breaks_stable_run_immediately(burning, active):
+    stats = settled_engine(sample_interval=30)
+    end = feed_stable(stats, count=5, interval=30, delta=8)
+    assert stats.report(end).hydraulic == HYDRAULIC_OK
+    for offset in (1, 1201):
+        at = end + timedelta(seconds=offset)
+        stats.note(supply=20.2, return_=20, burning=burning, active_zones=active, now=at)
+        report = stats.report(at)
+        assert report.hydraulic == HYDRAULIC_UNKNOWN
+        assert report.condensing == CONDENSING_UNKNOWN
+        assert report.calibration == CALIBRATION_INSUFFICIENT_DATA
+        assert REASON_DELTA_T_UNSTABLE in report.reason_codes
+        assert report.delta_t == pytest.approx(0.2)
+    stats.note(supply=20.2, return_=20, burning=True, active_zones=1, now=at + timedelta(seconds=1))
+    assert stats.report(at + timedelta(seconds=1)).stable_seconds == 0
 
 
 # ---------------------------------------------------------------------------
@@ -950,6 +969,20 @@ def test_snapshot_restore_round_trip() -> None:
     restored = settled_engine()
     restored.restore(stats.snapshot())
     assert restored.report(last) == before
+
+
+def test_legacy_snapshots_preserve_raw_delta_but_lack_active_zone_evidence() -> None:
+    stats = settled_engine()
+    last = feed_stable(stats, count=5, delta=8.0)
+    assert stats.report(last).hydraulic == HYDRAULIC_OK
+    payload = stats.snapshot()
+    payload["entries"] = [row[:7] for row in payload["entries"]]
+    restored = settled_engine()
+    restored.restore(payload)
+    report = restored.report(last)
+    assert report.delta_t == pytest.approx(8.0)
+    assert report.hydraulic == HYDRAULIC_UNKNOWN
+    assert report.calibration == CALIBRATION_INSUFFICIENT_DATA
 
 
 def test_restore_preserves_the_quality_and_current_value() -> None:

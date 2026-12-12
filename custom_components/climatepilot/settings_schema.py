@@ -188,7 +188,7 @@ def apply_settings(hass: HomeAssistant, config: Settings, settings: Settings) ->
     curve = {key: changes.pop(key) for key in form.CURVE_FIELD_KEYS if key in changes}
     if curve:
         if form.validate_curve(merged):
-            raise ValueError("请检查天气曲线的温度范围和夜间偏移")
+            raise ValueError("请检查天气曲线的温度范围和夜间偏移。冷天供水不能低于暖天供水")
         changes[c.CONF_WEATHER_CURVE] = {**(config.get(c.CONF_WEATHER_CURVE) or {}), **curve}
     if (
         c.CONF_WEATHER_FEEDBACK_MAX_TRIM in changes

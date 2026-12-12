@@ -44,12 +44,9 @@ from .const import (
     COMFORT_UNDERHEATING,
     COMFORT_UNKNOWN,
     DOMAIN,
-    FEEDBACK_UNAVAILABLE,
     FSM_DEGRADED,
-    HVAC_ACTION_HEATING,
-    STATE_UNAVAILABLE,
-    STATE_UNKNOWN,
 )
+from .zone_coordinator import zone_request
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from homeassistant.config_entries import ConfigEntry
@@ -57,8 +54,6 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
     from .coordinator import ClimatePilotCoordinator
-
-_UNREADABLE = (STATE_UNAVAILABLE, STATE_UNKNOWN, None)
 
 #: FSM states that mean the coordinator is not running normally.
 _DEGRADED_STATES = (FSM_DEGRADED,)
@@ -259,15 +254,7 @@ class HeatRequestBinarySensor(ClimatePilotZoneEntity, BinarySensorEntity):
 
     @property
     def is_on(self) -> bool | None:
-        zone = self.zone
-        if zone.feedback_quality == FEEDBACK_UNAVAILABLE:
-            return None
-        if zone.hvac_mode in _UNREADABLE:
-            return None
-        if zone.hvac_action is None:
-            # No trustworthy action feedback: unknown, not "no demand".
-            return None
-        return zone.hvac_action == HVAC_ACTION_HEATING
+        return zone_request(self.zone)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

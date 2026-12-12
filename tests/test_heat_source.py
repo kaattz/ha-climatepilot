@@ -804,3 +804,15 @@ def test_demand_off_debounce_while_heating_reports_wait_seconds() -> None:
     assert holding.state == FSM_HEATING
     assert holding.decision != DECISION_REVOKE_HEAT
     assert holding.wait_seconds == pytest.approx(FAST.demand_off_debounce - 10)
+
+@pytest.mark.parametrize("missing", [caps(min_temp=None), caps(max_temp=None), caps(step=0)])
+def test_incomplete_capabilities_never_pass_a_supply_target(missing):
+    fsm = machine(missing)
+    assert fsm._clamp_supply(42.5)[0] is None
+
+
+def test_capability_refresh_preserves_verification_flags():
+    fsm = machine(caps(semantics=False))
+    with pytest.raises(ValueError, match="verification"):
+        fsm.update_capabilities(caps(semantics=True))
+    assert not fsm.can_write_supply

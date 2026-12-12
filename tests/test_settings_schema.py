@@ -59,6 +59,15 @@ def test_empty_defaults_and_noop(hass):
     assert apply_settings(hass, config, fields) == config
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_feedback_switch_is_preserved_and_reverse_slope_rejected(hass, config, enabled):
+    config["weather_feedback_enabled"] = enabled
+    assert export_settings(hass, config)["weather_feedback_enabled"] is enabled
+    assert apply_settings(hass, config, {"night_offset": -1})["weather_feedback_enabled"] is enabled
+    with pytest.raises(ValueError, match="冷天供水"):
+        apply_settings(hass, config, {"supply_design": 39.5})
+
+
 def test_full_roundtrip_preserves_offline_bindings_and_hidden_values(hass, config):
     hass.states.clear()
     payload = export_settings(hass, config)

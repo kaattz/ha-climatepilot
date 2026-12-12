@@ -516,6 +516,33 @@ def test_samples_are_throttled_to_the_sample_interval() -> None:
     assert len(an.snapshot()["zones"][LIVING]["samples"]) == 10
 
 
+def test_24h_request_duty_excludes_gaps_and_records_edges_even_within_throttle():
+    an = analyser()
+
+    def note(seconds, demanding, current=21.0):
+        an.note(LIVING, current=current, target=21.0, demanding=demanding, now=at(seconds))
+
+    note(0, True)
+    note(6 * 3600, False)
+    note(24 * 3600, False)
+    result = an.verdict(LIVING, at(24 * 3600))
+    assert result.demand_duty_ratio == pytest.approx(0.25)
+    assert result.last_demand_at == at(6 * 3600)
+    assert result.as_dict()["demand_duty_pct"] == 25.0
+    assert result.as_dict()["demanding_minutes"] == 360.0
+
+    an = analyser()
+    note(0, True)
+    note(60, False)
+    note(120, False, None)
+    note(240, False)
+    note(300, False)
+    result = an.verdict(LIVING, at(300))
+    assert result.demand_duty_ratio == pytest.approx(60 / 180)
+    assert result.last_demand_at == at(60)
+    assert result.as_dict()["demanding_minutes"] == 1.0
+
+
 def test_throttled_readings_still_extend_the_time_semantics() -> None:
     """Skipping *records* must not freeze the clock.
 

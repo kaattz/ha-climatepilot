@@ -142,10 +142,14 @@ class ComfortVerdict:
     reason_codes: tuple[str, ...]
     below_target_no_demand_seconds: float = 0.0
     compliance_ratio: float | None = None
+    demand_duty_ratio: float | None = None
+    demanding_seconds: float = 0.0
+    last_demand_at: datetime | None = None
 
     def as_dict(self) -> dict[str, Any]:
         """Return a JSON-friendly export for entity attributes/diagnostics."""
         ratio = self.compliance_ratio
+        duty = self.demand_duty_ratio
         return {
             "zone_id": self.zone_id,
             "verdict": self.verdict,
@@ -159,6 +163,8 @@ class ComfortVerdict:
             "underheated_minutes": round(self.underheated_seconds / 60.0, 1),
             "compliance_ratio": None if ratio is None else round(ratio, 4),
             "compliance_pct": None if ratio is None else round(ratio * 100.0, 1),
+            "demand_duty_pct": None if duty is None else round(duty * 100.0, 1),
+            "demanding_minutes": round(self.demanding_seconds / 60.0, 1),
             "samples": self.samples,
             "reason_codes": list(self.reason_codes),
             #: Why "check the hydraulics" was advised: time spent below target
@@ -218,7 +224,8 @@ class ComfortAnalyser:
         trustworthy reading": nothing is recorded and the zone's verdict becomes
         :data:`COMFORT_UNKNOWN`. It is never interpreted as ``0``.
 
-        Valid observations are throttled to one per ``sample_interval``. The time
+        Steady observations are throttled to one per ``sample_interval``.
+        Request and target edges are recorded immediately. The time
         semantics are still updated on a throttled call - that is what keeps the
         last recorded sample valid up to ``now`` - and the first valid reading
         after a gap always gets through, so a dropout is closed precisely rather
@@ -250,6 +257,9 @@ class ComfortAnalyser:
         if (
             not was_gap
             and history.last_sample_at is not None
+            and history.samples
+            and history.samples[-1].demanding == bool(demanding)
+            and history.samples[-1].target == goal
             and self._sample_interval > 0.0
             and (now - history.last_sample_at).total_seconds() < self._sample_interval
         ):
@@ -296,6 +306,8 @@ class ComfortAnalyser:
         deviation_seconds = 0.0
         attributed_seconds = 0.0
         in_band_seconds = 0.0
+        demanding_seconds = 0.0
+        last_demand_at = None
 
         over_run = 0.0
         under_run = 0.0
@@ -318,6 +330,9 @@ class ComfortAnalyser:
             #: time at" rather than an average over an arbitrary sample cadence.
             deviation_seconds += deviation * duration
             attributed_seconds += duration
+            if sample.demanding:
+                demanding_seconds += duration
+                last_demand_at = end
 
             if deviation >= self._overheat_delta:
                 over_seconds += duration
@@ -356,95 +371,48 @@ class ComfortAnalyser:
         samples = len(window_samples)
         average = deviation_seconds / attributed_seconds if attributed_seconds > 0.0 else 0.0
         compliance = in_band_seconds / attributed_seconds if attributed_seconds > 0.0 else None
+        duty = demanding_seconds / attributed_seconds if attributed_seconds > 0.0 else None
+        if window_samples and window_samples[-1].demanding and not history.gap_open:
+            last_demand_at = horizon
 
+        verdict, advice = COMFORT_OK, ADVICE_NONE
+        reasons: list[str] = []
         if samples == 0 or history.gap_open:
-            # Either nothing trustworthy in the window, or the feed is currently
-            # lost. Both are "unknown", never "ok".
-            return ComfortVerdict(
-                zone_id=zone_id,
-                verdict=COMFORT_UNKNOWN,
-                advice=ADVICE_NONE,
-                average_deviation=average,
-                max_over=max(max_over, 0.0),
-                max_under=max(max_under, 0.0),
-                overheated_seconds=over_seconds,
-                underheated_seconds=under_seconds,
-                samples=samples,
-                reason_codes=(REASON_NO_DATA,),
-                below_target_no_demand_seconds=below_no_demand_seconds,
-                compliance_ratio=compliance,
-            )
-
-        if over_run >= self._overheat_dwell:
+            verdict = COMFORT_UNKNOWN
+            reasons.append(REASON_NO_DATA)
+        elif over_run >= self._overheat_dwell:
             elsewhere = self._demanding_elsewhere(
                 key, over_run_start or (now - timedelta(seconds=over_run)), horizon
             )
-            reasons = [REASON_OVERHEAT]
+            verdict = COMFORT_OVERHEATING
+            advice = ADVICE_LOWER_SUPPLY if elsewhere else ADVICE_CHECK_SCHEDULE
+            reasons.append(REASON_OVERHEAT)
             if elsewhere:
                 reasons.append(REASON_OTHER_ZONE_DEMANDING)
-            return _verdict(
-                zone_id,
-                COMFORT_OVERHEATING,
-                ADVICE_LOWER_SUPPLY if elsewhere else ADVICE_CHECK_SCHEDULE,
-                average,
-                max_over,
-                max_under,
-                over_seconds,
-                under_seconds,
-                samples,
-                reasons,
-                below_no_demand_seconds,
-                compliance,
-            )
+        elif under_run >= self._underheat_dwell:
+            verdict, advice = COMFORT_UNDERHEATING, ADVICE_RAISE_SUPPLY
+            reasons.extend((REASON_UNDERHEAT, REASON_DEMAND_PRESENT))
+        elif below_no_demand_run >= self._underheat_dwell:
+            # A long cold spell without demand warrants a check, not a hotter curve.
+            advice = ADVICE_CHECK_HYDRAULICS
+            reasons.append(REASON_BELOW_TARGET_WITHOUT_DEMAND)
 
-        if under_run >= self._underheat_dwell:
-            return _verdict(
-                zone_id,
-                COMFORT_UNDERHEATING,
-                ADVICE_RAISE_SUPPLY,
-                average,
-                max_over,
-                max_under,
-                over_seconds,
-                under_seconds,
-                samples,
-                [REASON_UNDERHEAT, REASON_DEMAND_PRESENT],
-                below_no_demand_seconds,
-                compliance,
-            )
-
-        if below_no_demand_run >= self._underheat_dwell:
-            # Below target for a full dwell with the thermostat not asking for
-            # heat: deadband no longer explains it, so point at the hydraulics.
-            # The verdict stays OK - see the module docstring.
-            return _verdict(
-                zone_id,
-                COMFORT_OK,
-                ADVICE_CHECK_HYDRAULICS,
-                average,
-                max_over,
-                max_under,
-                over_seconds,
-                under_seconds,
-                samples,
-                [REASON_BELOW_TARGET_WITHOUT_DEMAND],
-                below_no_demand_seconds,
-                compliance,
-            )
-
-        return _verdict(
-            zone_id,
-            COMFORT_OK,
-            ADVICE_NONE,
-            average,
-            max_over,
-            max_under,
-            over_seconds,
-            under_seconds,
-            samples,
-            [],
-            below_no_demand_seconds,
-            compliance,
+        return ComfortVerdict(
+            zone_id=zone_id,
+            verdict=verdict,
+            advice=advice,
+            average_deviation=average,
+            max_over=max(0.0, max_over),
+            max_under=max(0.0, max_under),
+            overheated_seconds=over_seconds,
+            underheated_seconds=under_seconds,
+            samples=samples,
+            reason_codes=tuple(reasons),
+            below_target_no_demand_seconds=below_no_demand_seconds,
+            compliance_ratio=compliance,
+            demand_duty_ratio=duty,
+            demanding_seconds=demanding_seconds,
+            last_demand_at=last_demand_at,
         )
 
     def verdicts(self, now: datetime) -> dict[str, ComfortVerdict]:
@@ -617,36 +585,6 @@ def _trim(items: list[Any], cutoff: datetime, limit: int) -> list[Any]:
 
 def _at_of(item: Any) -> datetime:
     return item.at if isinstance(item, ComfortSample) else item
-
-
-def _verdict(
-    zone_id: str,
-    verdict: str,
-    advice: str,
-    average: float,
-    max_over: float,
-    max_under: float,
-    over_seconds: float,
-    under_seconds: float,
-    samples: int,
-    reasons: list[str],
-    below_no_demand_seconds: float,
-    compliance_ratio: float | None,
-) -> ComfortVerdict:
-    return ComfortVerdict(
-        zone_id=zone_id,
-        verdict=verdict,
-        advice=advice,
-        average_deviation=average,
-        max_over=max(0.0, max_over),
-        max_under=max(0.0, max_under),
-        overheated_seconds=over_seconds,
-        underheated_seconds=under_seconds,
-        samples=samples,
-        reason_codes=tuple(reasons),
-        below_target_no_demand_seconds=below_no_demand_seconds,
-        compliance_ratio=compliance_ratio,
-    )
 
 
 def _unknown_verdict(zone_id: str) -> ComfortVerdict:

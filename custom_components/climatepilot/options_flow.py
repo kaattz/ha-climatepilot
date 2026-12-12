@@ -88,10 +88,10 @@ from .const import (
     DEFAULT_SHORT_CYCLE_SECONDS,
     DEFAULT_STARTUP_GRACE,
     DEFAULT_TARGET_STEP,
-    DEFAULT_WEATHER_FEEDBACK_ENABLED,
     DEFAULT_WEATHER_FEEDBACK_MAX_TRIM,
     DEFAULT_WEATHER_STALE_AFTER,
     DEFAULT_ZONE_TOLERANCE,
+    LEGACY_WEATHER_FEEDBACK_ENABLED,
     OVERRIDE_NEXT_SCHEDULE,
     OVERRIDE_POLICIES,
     STATE_UNAVAILABLE,
@@ -637,7 +637,7 @@ def validate_curve(curve: Mapping[str, Any]) -> str | None:
 
     if outdoor_stop <= outdoor_design:
         return "invalid_curve"
-    if supply_max <= supply_min:
+    if supply_max <= supply_min or supply_design < supply_eco:
         return "invalid_curve"
     if not supply_min <= supply_design <= supply_max:
         return "invalid_curve"
@@ -956,7 +956,7 @@ def zone_detail_schema(zone: Mapping[str, Any]) -> vol.Schema:
 
 def heat_source_schema(config: Mapping[str, Any]) -> vol.Schema:
     """Shared heat-source bindings, curve, feedback and verification fields."""
-    feedback = config.get(CONF_WEATHER_FEEDBACK_ENABLED, DEFAULT_WEATHER_FEEDBACK_ENABLED)
+    feedback = config.get(CONF_WEATHER_FEEDBACK_ENABLED, LEGACY_WEATHER_FEEDBACK_ENABLED)
     max_trim = config.get(CONF_WEATHER_FEEDBACK_MAX_TRIM, DEFAULT_WEATHER_FEEDBACK_MAX_TRIM)
     trim_key, trim_field = number_field(
         CONF_WEATHER_FEEDBACK_MAX_TRIM,
@@ -1185,7 +1185,7 @@ class ClimatePilotOptionsFlow(OptionsFlowWithReload):
         """Edit the boiler, its sensors, the curve and the attestations."""
         config = self.config
         errors: dict[str, str] = {}
-        feedback = config.get(CONF_WEATHER_FEEDBACK_ENABLED, DEFAULT_WEATHER_FEEDBACK_ENABLED)
+        feedback = config.get(CONF_WEATHER_FEEDBACK_ENABLED, LEGACY_WEATHER_FEEDBACK_ENABLED)
         max_trim = config.get(CONF_WEATHER_FEEDBACK_MAX_TRIM, DEFAULT_WEATHER_FEEDBACK_MAX_TRIM)
 
         if user_input is not None:

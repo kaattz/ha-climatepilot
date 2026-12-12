@@ -10,7 +10,7 @@ by [HomeAxis](https://github.com/kaattz)
 
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://github.com/hacs/integration)
 [![HA Version](https://img.shields.io/badge/Home%20Assistant-2025.1%2B-18BCF2.svg)](https://www.home-assistant.io/)
-[![Version](https://img.shields.io/badge/version-0.5.1-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.6.1-blue.svg)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 > **v0.5.0 — 已在一台实机上以「观察模式」运行，但观察期未满、未经完整采暖季验证。**
@@ -111,13 +111,17 @@ KNX 面板没有 HA 用户身份，因此不能用 `context.user_id` 判断手�
 
 `heat` 模式**不等于**要热。集成依据 `hvac_action=heating`（或用户指定的请求对象）判定；`unknown`/`unavailable` 进入不确定状态，**绝不当作"无需求"**。
 
+房间已关闭时暂停自动写入与舒适度统计。任一分区信号不确定时暂停协调供暖，只撤销本集成持有的采暖请求。
+
 ### 4. 有界辅助热负载
 
 替代"当前室温 +2℃ 无限追涨"：以**房间日程目标**为基准加一个小的、有上限的偏移，且有退出回差、夜间禁止、最短切换间隔，并在其他房间需求结束时**明确归位**。它不是锅炉最小流量的安全保证。
 
 ### 5. 天气补偿
 
-两点线性曲线 + 限幅 + 防抖 + 最小下发间隔。数据无效或过期时**保持最后一次已确认的安全值并告警**，绝不按 0℃ 猜测。支持"仅建议值"模式（不写锅炉，只输出计算结果）。
+使用两点线性曲线，根据设备的实际温度范围与步长计算可执行档位。室外温度缺失或过期时暂停自动调温。供水命令发出后等待锅炉回读，180 秒仍未确认会暂停自动调温，并保留撤销采暖请求的能力。
+
+新安装默认关闭室温微调，升级保留原设置。开启后仍需协调模式、允许下发、通过设备核验且有可信的采暖燃烧和房间需求。建议先用静态曲线，结合房间请求占比、舒适度和短循环记录判断是否需要调整。[查看面板和日程模板说明](docs/DASHBOARD.md)。
 
 ### 6. 燃烧诊断
 

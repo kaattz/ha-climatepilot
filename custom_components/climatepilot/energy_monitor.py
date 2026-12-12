@@ -212,10 +212,12 @@ class EnergyMonitor:
         base_c: float = DEFAULT_DEGREE_DAY_BASE_C,
         *,
         meter_entity: str | None = None,
+        outdoor_entity: str | None = None,
         max_gap_seconds: float | None = DEFAULT_ENERGY_MAX_GAP_SECONDS,
     ) -> None:
         base = _finite(base_c)
         self.base_c = DEFAULT_DEGREE_DAY_BASE_C if base is None else base
+        self._outdoor_entity = outdoor_entity
         self._meter_entity: str | None = (
             meter_entity.strip()
             if isinstance(meter_entity, str) and meter_entity.strip()
@@ -233,6 +235,7 @@ class EnergyMonitor:
         self._last_gas_total: float | None = None
         self._last_note: datetime | None = None
         self._meter_reset: bool = False
+        self._day_reset = self._month_reset = self._month_misaligned = False
 
     # ------------------------------------------------------------------
     # Recording
@@ -289,7 +292,7 @@ class EnergyMonitor:
                 # The meter was replaced or rolled over. Everything measured
                 # against the old reading is no longer comparable, so both
                 # periods restart from the new value.
-                self._meter_reset = True
+                self._meter_reset = self._day_reset = self._month_reset = True
                 self._day.gas_start = total
                 self._month.gas_start = total
             if self._day.gas_start is None:
@@ -351,6 +354,7 @@ class EnergyMonitor:
                 carry = self._day.gas_last
             else:
                 self._prev_day = None
+        self._day_reset = False
         self._day = _DayAccumulator(new_key)
         self._day.gas_start = carry
 
@@ -370,6 +374,7 @@ class EnergyMonitor:
             self._prev_month = self._month if consecutive else None
             if consecutive:
                 carry = self._month.gas_last
+        self._month_reset = self._month_misaligned = False
         self._month = _MonthAccumulator(new_key)
         self._month.gas_start = carry
 
@@ -391,12 +396,16 @@ class EnergyMonitor:
         gas_month = None if month is None else month.gas_used()
 
         coverage_today = self._coverage(today, now)
+        coverage_month = self._coverage(month, now)
 
         # The ratio is deliberately undefined when there is nothing to divide by:
         # returning 0 would claim perfect efficiency, and infinity would break
         # every consumer.
         gas_per_degree_day: float | None = None
-        if gas_month is not None and degree_days_month > 0.0:
+        if (
+            gas_month is not None and degree_days_month > 0.0
+            and not self._month_reset and not self._month_misaligned
+        ):
             gas_per_degree_day = gas_month / degree_days_month
 
         readings = {
@@ -413,6 +422,11 @@ class EnergyMonitor:
             "gas_per_degree_day": _round_opt(gas_per_degree_day),
             "coverage_today": _round_opt(coverage_today),
             "degree_days_trusted": coverage_today >= ENERGY_COVERAGE_TRUSTED,
+            "coverage_this_month": _round_opt(coverage_month),
+            "month_degree_days_trusted": coverage_month >= ENERGY_COVERAGE_TRUSTED,
+            "month_misaligned": self._month_misaligned,
+            "day_reset": self._day_reset,
+            "month_reset": self._month_reset,
             "meter_reset_detected": self._meter_reset,
             "base_c": self.base_c,
         }
@@ -423,25 +437,25 @@ class EnergyMonitor:
         """Return only the persistable payload (convenience for the store)."""
         return self._persist_payload()
 
-    def _coverage(self, day: _DayAccumulator | None, now: datetime | None) -> float:
-        """Fraction of the elapsed day that had a usable temperature reading.
-
-        The denominator is time elapsed *today*, not a fixed 24 hours: at 06:00 a
-        perfect record of the six hours so far is full coverage, not 25%.
-        """
-        if day is None or now is None:
+    @staticmethod
+    def _coverage(
+        period: _DayAccumulator | _MonthAccumulator | None, now: datetime | None
+    ) -> float:
+        """Share of elapsed time with usable outdoor readings, since local midnight."""
+        if period is None or now is None:
             return 0.0
-        elapsed = (
-            now - datetime.combine(day.key, datetime.min.time(), tzinfo=now.tzinfo)
-        ).total_seconds()
-        if elapsed <= 0:
-            return 0.0
-        return min(1.0, day.covered_seconds / elapsed)
+        start = period.key if isinstance(period, _DayAccumulator) else date(*period.key, 1)
+        elapsed = (now - datetime.combine(start, datetime.min.time(), tzinfo=now.tzinfo)).total_seconds()
+        return min(1.0, period.covered_seconds / elapsed) if elapsed > 0 else 0.0
 
     def _persist_payload(self) -> dict[str, Any]:
         return {
             "base_c": self.base_c,
             "meter_entity": self._meter_entity,
+            "outdoor_entity": self._outdoor_entity,
+            "day_reset": self._day_reset,
+            "month_reset": self._month_reset,
+            "month_misaligned": self._month_misaligned,
             "day": None if self._day is None else self._day.to_dict(),
             "month": None if self._month is None else self._month.to_dict(),
             "prev_day": None if self._prev_day is None else self._prev_day.to_dict(),
@@ -478,6 +492,7 @@ class EnergyMonitor:
         self._last_gas_total = None
         self._last_note = None
         self._meter_reset = False
+        self._day_reset = self._month_reset = self._month_misaligned = False
 
         if not isinstance(data, dict):
             return
@@ -499,6 +514,9 @@ class EnergyMonitor:
         self._last_gas_total = _finite(payload.get("last_gas_total"))
         self._meter_reset = bool(payload.get("meter_reset"))
 
+        self._day_reset = bool(payload.get("day_reset"))
+        self._month_reset = bool(payload.get("month_reset", self._meter_reset))
+        self._month_misaligned = bool(payload.get("month_misaligned"))
         raw_note = payload.get("last_note")
         if isinstance(raw_note, str):
             try:
@@ -506,9 +524,12 @@ class EnergyMonitor:
             except ValueError:
                 self._last_note = None
 
-        if stored_base is not None and abs(stored_base - self.base_c) > 1e-6:
-            # Base temperature changed: keep same-meter gas totals, but discard
-            # degree-day accumulators computed against the previous base.
+        if (
+            (stored_base is not None and abs(stored_base - self.base_c) > 1e-6)
+            or payload.get("outdoor_entity", self._outdoor_entity) != self._outdoor_entity
+        ):
+            # Weather series changed. Keep gas totals, suppress the mixed-period ratio.
+            self._month_misaligned = self._month is not None
             for day_acc in (self._day, self._prev_day):
                 if day_acc is not None:
                     day_acc.degree_days = 0.0
@@ -520,11 +541,9 @@ class EnergyMonitor:
                     month_acc.covered_seconds = 0.0
             self._last_note = None
 
-        if (
-            stored_meter is not None
-            and self._meter_entity is not None
-            and stored_meter != self._meter_entity
-        ):
+        if "meter_entity" in payload and stored_meter != self._meter_entity:
+            self._month_misaligned = self._month is not None
+            self._day_reset = self._month_reset = False
             # Switched to a different gas meter entity: discard previous meter's
             # baselines so a higher-reading meter does not create a fake delta.
             for acc in (self._day, self._month, self._prev_day, self._prev_month):

@@ -850,6 +850,8 @@ def test_heat_source_rejects_an_invalid_curve() -> None:
 
 def test_curve_validation_rules() -> None:
     assert of.validate_curve(CURVE) is None
+    assert of.validate_curve({**CURVE, CONF_CURVE_SUPPLY_DESIGN: 40.0}) is None
+    assert of.validate_curve({**CURVE, CONF_CURVE_SUPPLY_DESIGN: 39.5}) == "invalid_curve"
     assert of.validate_curve({**CURVE, CONF_CURVE_OUTDOOR_STOP: 0.0}) == "invalid_curve"
     assert of.validate_curve({**CURVE, CONF_CURVE_SUPPLY_MAX: 35.0}) == "invalid_curve"
     assert of.validate_curve({**CURVE, CONF_CURVE_SUPPLY_DESIGN: 99.0}) == "invalid_curve"

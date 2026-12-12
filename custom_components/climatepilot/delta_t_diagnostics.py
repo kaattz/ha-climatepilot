@@ -216,6 +216,7 @@ class _Entry:
 
     sample: DeltaTSample
     burning: bool
+    active_zones: int
     underheating: int
     overheating: int
 
@@ -297,6 +298,10 @@ class DeltaTDiagnostics:
 
         if (
             self._last_sample_at is not None
+            and self._entries
+            and self._entries[-1].burning == bool(burning)
+            and bool(self._entries[-1].active_zones) == bool(active_zones)
+            and not self._break_between(self._last_sample_at, now)
             and self._sample_interval > 0.0
             and (now - self._last_sample_at).total_seconds() < self._sample_interval
         ):
@@ -314,6 +319,7 @@ class DeltaTDiagnostics:
                     return_c=return_value,
                 ),
                 burning=bool(burning),
+                active_zones=_count(active_zones),
                 underheating=_count(underheating_zones),
                 overheating=_count(overheating_zones),
             )
@@ -383,16 +389,14 @@ class DeltaTDiagnostics:
                 hydraulic = HYDRAULIC_OK
                 reasons.append(REASON_DELTA_T_OK)
 
-            burning = [entry for entry in run if entry.burning]
-            if burning:
-                mean_return = _mean([entry.sample.return_c for entry in burning])
-                condensing = (
-                    CONDENSING_LIKELY
-                    if mean_return <= self._condensing_return_c
-                    else CONDENSING_UNLIKELY
-                )
+            mean_return = _mean([entry.sample.return_c for entry in run])
+            condensing = (
+                CONDENSING_LIKELY
+                if mean_return <= self._condensing_return_c
+                else CONDENSING_UNLIKELY
+            )
 
-            calibration = self._calibration(window, reasons)
+            calibration = self._calibration(run, reasons)
         else:
             # No settled evidence (probes missing, or too short a run): the
             # hydraulic verdict cannot be issued, and neither can the curve
@@ -429,6 +433,7 @@ class DeltaTDiagnostics:
                     entry.burning,
                     entry.underheating,
                     entry.overheating,
+                    entry.active_zones,
                 ]
                 for entry in self._entries
             ],
@@ -499,11 +504,13 @@ class DeltaTDiagnostics:
         Neighbours must be within :data:`STABLE_TOLERANCE_C` of each other and no
         probe dropout may have been recorded between them.
         """
-        if not window:
+        if not window or not window[-1].burning or not window[-1].active_zones:
             return []
         run_reversed: list[_Entry] = [window[-1]]
         for index in range(len(window) - 2, -1, -1):
             current = window[index]
+            if not current.burning or not current.active_zones:
+                break
             following = run_reversed[-1]
             if abs(following.sample.delta_t - current.sample.delta_t) > STABLE_TOLERANCE_C:
                 break
@@ -665,6 +672,7 @@ def _opt_entries(raw: Any) -> list[_Entry]:
                 burning=bool(item[4]) if len(item) > 4 else False,
                 underheating=_count(item[5]) if len(item) > 5 else 0,
                 overheating=_count(item[6]) if len(item) > 6 else 0,
+                active_zones=_count(item[7]) if len(item) > 7 else 0,
             )
         )
     out.sort(key=lambda entry: entry.sample.at)

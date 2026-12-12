@@ -84,6 +84,7 @@ const css = `
   .overview .tile { min-height: 57px; padding: 8px }
   .tile small { display:block; color: var(--muted); font-size: 12px; margin-bottom: 2px }
   .tile b { font-size: 16px; font-weight: 650; white-space: nowrap }
+  .tile b.description { font-size: 12px; white-space: normal; line-height: 1.4; text-wrap: balance }
   .supply b,.probes b { white-space: nowrap }
   .tile.active { border-color: var(--edge); background: linear-gradient(135deg, color-mix(in srgb, var(--warm) 45%, var(--surface)), var(--surface)) }
   .tile.active b,.stats .minutes.hot { color: var(--hot) }
@@ -95,9 +96,11 @@ const css = `
   .empty { color: var(--muted); padding-block: 4px }
   details.card { padding-block: 8px }
   details summary { font-size: 13px; font-weight: 650 }
+  details.card h3 { margin-top: 14px }
+  details.card h3 + .metrics { margin-top: 0 }
   .metrics { margin-top: 16px; gap: 10px 32px }
   .metrics button { display: flex; justify-content: space-between; gap: 10px; width: 100%; padding-block: 10px; border-bottom: 1px solid var(--line) }
-  .metrics span,.metrics p { color: var(--muted); font-size: 12px }
+  .metrics span { color: var(--muted); font-size: 12px; overflow-wrap: anywhere }
   .metrics b { text-align: end; overflow-wrap: anywhere }
   .bins { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-block: 10px }
   .bins span { white-space: nowrap }
@@ -191,19 +194,19 @@ const names = {
 };
 const label = key => Object.hasOwn(names, key) ? names[key] : "—";
 
-function entity(states, id) {
+function entity(states, id, keepUnknownAttrs = false) {
   const item = states[id];
   const valid = item?.state && !["unknown", "unavailable"].includes(item.state);
   return {
     state: valid ? item.state : null,
-    attrs: valid ? item.attributes ?? {} : {},
+    attrs: valid || (keepUnknownAttrs && item?.state === "unknown") ? item.attributes ?? {} : {},
     link: item ? `data-entity="${esc(id)}"` : "disabled",
   };
 }
 function tile(item, name, symbol, value, tone = "") {
   return `<button class="tile ${tone === "active" ? "active" : ""}" ${item.link}>
     ${icon(symbol, tone === "good" ? "good" : "")}
-    <span><small>${name}</small><b>${esc(value)}</b></span></button>`;
+    <span><small>${name}</small><b class="${tone === "description" ? "description" : ""}">${esc(value)}</b></span></button>`;
 }
 
 // HA can still have earlier wording in sensor attributes and timeline entries.
@@ -215,10 +218,10 @@ function roomSymbol(title) {
 
 function room(hass, id, key) {
   const get = suffix => entity(hass.states, `sensor.cp_${key}_${suffix}`);
-  const target = get("effective_setpoint");
+  const target = entity(hass.states, id, true);
   const current = get("zone_temperature");
   const source = get("setpoint_source");
-  const verdict = get("comfort_verdict");
+  const verdict = entity(hass.states, `sensor.cp_${key}_comfort_verdict`, true);
   const request = entity(hass.states, `binary_sensor.cp_${key}_heat_request`);
   const device = hass.devices?.[hass.entities?.[id]?.device_id];
   const friendly = hass.states[id]?.attributes?.friendly_name?.replace(/\s*(有效目标温度|有效目标|有效设定温度|effective setpoint)$/i, "");
@@ -227,22 +230,32 @@ function room(hass, id, key) {
   const symbol = roomSymbol(title);
   const mode = label(source.state ?? target.attrs.source);
   const summary = demandText(target.attrs.summary);
+  const off = target.attrs.hvac_mode === "off" || verdict.attrs.hvac_mode === "off";
+  const below = verdict.attrs.reason_codes?.includes("below_target_without_demand");
   const reliable = num(current.state) !== null && num(target.state) !== null &&
     [current, target].every(item => !item.attrs.feedback_quality || item.attrs.feedback_quality === "valid");
   let badge = "待确认", tone = "";
-  if (request.state === "on") {
+  if (off) {
+    badge = "已关闭";
+  } else if (request.state === "on") {
     badge = "请求供暖";
     tone = "heat";
   } else if (request.state === "off" && reliable) {
-    const met = summary.endsWith("已达标") || num(current.state) >= num(target.state);
+    const met = !below && (summary.endsWith("已达标") || num(current.state) >= num(target.state));
     badge = met ? "已达标" : "暂无请求";
     tone = met ? "ok" : "";
   }
   const minutes = verdict.attrs.overheated_minutes;
-  const comfortable = verdict.state === "ok";
+  const measured = reliable && request.state !== null && !off;
+  const comfortable = measured && verdict.state === "ok" && !below;
+  const comfort = off ? "已关闭" : !measured ? "待确认" : below ? "低于目标·暂无请求" : label(verdict.state);
+  const duty = num(verdict.attrs.demand_duty_pct);
   return {
+    dutyRow: `<button ${verdict.link}><span>${esc(title)}</span><b>${duty === null ? "暂无样本" :
+      format(duty, "%", 1) + " · " + format(verdict.attrs.demanding_minutes, " 分钟")}</b></button>`,
+    cold: measured && verdict.state === "underheating",
     row: `<button class="zone" ${target.link} title="${esc(summary)}">
-      <strong>${esc(short)}</strong><small>${mode} ${temp(target.state, 1)}</small>
+      <strong>${esc(short)}</strong><small>${off ? "暂停调节" : mode + " " + temp(target.state, 1)}</small>
       <span class="badge ${tone}">${badge}</span></button>`,
     card: `<section class="card room">
       <div class="row">${icon(symbol)}<h2>${esc(title)}</h2></div>
@@ -253,7 +266,7 @@ function room(hass, id, key) {
       <div class="tiles">
         ${tile(target, "有效目标", "thermometer", temp(target.state, 1))}
         ${tile(current, "房间温度", "thermometer", temp(current.state, 1))}
-        ${tile(verdict, "舒适判定", comfortable ? "check" : "thermometer", label(verdict.state), comfortable ? "good" : "")}
+        ${tile(verdict, "舒适判定", comfortable ? "check" : "thermometer", comfort, comfortable ? "good" : below ? "description" : "")}
         ${tile(source, "目标来源", "calendar", mode)}
       </div></section>`,
   };
@@ -270,31 +283,57 @@ function timeline(recent) {
   ).join("") || '<p class="empty">暂无运行记录</p>';
 }
 
-function analysis(states, summary) {
+function analysis(states, summary, rooms, supply) {
   const cycling = entity(states, "sensor.cp_cycling_quality");
   const gas = entity(states, "sensor.cp_gas_today");
-  const days = entity(states, "sensor.cp_degree_days_today");
+  const days = entity(states, "sensor.cp_degree_days_today", true);
+  const month = entity(states, "sensor.cp_gas_per_degree_day", true);
+  const monthlyCoverage = num(month.attrs.coverage_this_month);
+  const monthlyStatus = month.attrs.month_misaligned ? "本月统计口径变更" :
+    month.attrs.month_reset ? "本月表计重置" :
+    month.attrs.month_trusted === false ? "本月样本不足" : format(month.state, " m³/°C·d");
   const metric = (item, name, value) =>
     `<button ${item.link}><span>${name}</span><b>${esc(value)}</b></button>`;
-  const bins = cycling.attrs.histogram_heating;
+  const trusted = cycling.attrs.quality === "valid" && cycling.attrs.includes_dhw === false;
+  const bins = trusted && cycling.attrs.histogram_heating;
   const coverage = num(days.attrs.coverage);
+  const shortCycles = trusted && entity(states, "binary_sensor.cp_short_cycle_alert").state === "on";
+  const advice = shortCycles ? "检测到短循环，请对比单间与多间请求时的燃烧时长，先核查水路再调整曲线。" :
+    rooms.some(room => room.cold) ? "有房间欠温。若仅该房间请求占比高，先检查该区供暖；多间持续欠温再检查冷天曲线。" :
+    "请求占比按各房间有效观测时长计算。请结合欠温和短循环判断，不能单凭占比调整曲线。";
   return `<details class="card"><summary>运行分析</summary>
     <div class="metrics">
-      ${metric(cycling, "24 小时采暖燃烧时长", format(cycling.attrs.heating_runtime_minutes_24h, " 分钟"))}
-      ${metric(cycling, "平均单次采暖时长", format(cycling.attrs.average_heating_burn_seconds, " 秒"))}
+      ${metric(cycling, "24 小时采暖燃烧时长", trusted ? format(cycling.attrs.heating_runtime_minutes_24h, " 分钟") :
+        cycling.attrs.includes_dhw ? "可能包含生活热水" : "数据不足")}
+      ${metric(cycling, "平均单次采暖时长", trusted ? format(cycling.attrs.average_heating_burn_seconds, " 秒") : "—")}
       ${states["sensor.cp_gas_today"] ? metric(gas, "今日全屋用气（含热水、烹饪）", format(gas.state, " m³")) : ""}
-      ${states["sensor.cp_degree_days_today"] ? metric(days, "今日采暖度日", format(days.state)) +
-        metric(days, "室外温度覆盖率", coverage === null ? "—" :
+      ${states["sensor.cp_degree_days_today"] ? metric(days, "今日采暖度日", coverage === 0 ? "暂无样本" : format(days.state)) +
+        metric(days, "今日室外温度覆盖率", coverage === null ? "—" :
           format(coverage * 100, "%", 1) + (days.attrs.trusted === false ? " · 样本不足" : "")) : ""}
+      ${states["sensor.cp_gas_per_degree_day"] ? metric(month, "本月室外温度覆盖率",
+        monthlyCoverage === null ? "—" : format(monthlyCoverage * 100, "%", 1)) +
+        metric(month, "本月全屋每度日用气", monthlyStatus) : ""}
     </div>
+    ${month.attrs.month_misaligned ? `<p class="empty">${energyChangeNote}</p>` : ""}
     ${bins ? `<div class="bins">采暖燃烧分布 ${Object.entries(bins).map(([range, count]) =>
       `<span>${esc(range)} · ${format(count, " 次")}</span>`).join("")}</div>` : ""}
-    <p class="empty">${esc(summary)}</p></details>`;
+    ${rooms.length ? `<h3>近 24 小时供暖请求占比</h3><div class="metrics">${rooms.map(r => r.dutyRow).join("")}</div>
+      <p class="empty">${advice}</p>` : ""}
+    <p class="empty">${esc(summary)}</p>
+    ${supply.attrs.feedback_blocked_reason ? `<p class="empty">${esc(supply.attrs.feedback_blocked_reason)}</p>` : ""}</details>`;
 }
 
 const PROBES = "sensor.cp_return_temperature";
 const BURNER = "sensor.cp_last_burn_duration";
 const SUGGESTION = "sensor.cp_suggested_supply_temp";
+// Older backends expose only the continuous suggestion. A null executable
+// value on newer versions means there is no confirmed usable setting.
+function suggestedTemp(item) {
+  if (item.state === null || (item.attrs.quality && item.attrs.quality !== "valid")) return "—";
+  if (!Object.hasOwn(item.attrs, "executable_suggested")) return temp(item.state, 0);
+  const value = num(item.attrs.executable_suggested);
+  return value === null ? "—" : format(value, "°C");
+}
 const probeValue = side => side?.usable === true ? num(side.value) : null;
 function probeRow(states) {
   const pair = states[PROBES];
@@ -318,7 +357,7 @@ function dashboard(hass) {
   const mode = get("select.cp_control_mode");
   const zones = get("sensor.cp_active_zones");
   const outside = get("sensor.cp_outdoor_temperature");
-  const supply = get(SUGGESTION);
+  const supply = entity(states, SUGGESTION, true);
   const boiler = get("sensor.cp_supply_temperature");
   const active = heat.state === "heating";
   const rooms = [];
@@ -327,14 +366,17 @@ function dashboard(hass) {
     if (match) rooms.push(room(hass, id, match[1]));
   }
   const full = heat.attrs.supply_summary || supply.attrs.summary;
+  const suggested = suggestedTemp(supply);
+  const readback = supply.attrs.supply_readback_mismatch ? "回读未确认，暂停自动调温" :
+    supply.attrs.supply_readback_pending ? "等待锅炉回读" : "";
   const caption = num(supply.attrs.base_suggested) === null ? esc(full || "暂无供水建议") :
-    `室外 ${temp(supply.attrs.outdoor ?? outside.state, 1)} → 曲线 ${temp(supply.attrs.base_suggested, 1)} → 建议 <b>${temp(supply.state, 0)}</b>`;
+    `室外 ${temp(supply.attrs.outdoor ?? outside.state, 1)} → 曲线 ${temp(supply.attrs.base_suggested, 1)} → 建议 <b>${suggested}</b>`;
   return `<div class="top">
     <section class="card">
       <h2>实时决策与运行时间线</h2>
       <div class="headline">${icon("fire", active ? "fire" : "")}
         <div><h3>${esc(demandText(heat.attrs.summary) || (heat.state ? label(heat.state) : "采暖状态不可用"))}</h3>
-        <button class="supply" ${supply.link} title="${esc(full)}">${caption}</button></div>
+        <button class="supply" ${supply.link} title="${esc(full)}">${caption}${readback ? " · " + readback : ""}</button></div>
       </div>
       ${rooms.map(r => r.row).join("") || '<p class="empty">暂无可用房间</p>'}
       <div class="history"><h3>最近动态</h3><div class="timeline" tabindex="0">${timeline(heat.attrs.recent_events)}</div></div>
@@ -348,7 +390,7 @@ function dashboard(hass) {
         ${tile(mode, "控制模式", "sliders", label(mode.state))}
         ${tile(zones, "需求分区数", "layers", format(zones.state))}
         ${tile(outside, "室外温度", "thermometer", temp(outside.state))}
-        ${tile(supply, "建议供水温度", "water", temp(supply.state, 0))}
+        ${tile(supply, "建议供水温度", "water", suggested)}
         ${tile(boiler, "锅炉设定水温", "flame", temp(boiler.state))}
       </div>
       ${probeRow(states)}
@@ -361,7 +403,7 @@ function dashboard(hass) {
     </div>
     <div class="chart" aria-live="polite"></div></div>
   </section>
-  ${analysis(states, full)}`;
+  ${analysis(states, full, rooms, supply)}`;
 }
 
 
@@ -478,30 +520,58 @@ function plot(width, start, end, lines, burns, tick, marker, preview = false) {
 
 function weatherChart(item, width) {
   const {weather_curve: curve, outdoor, feedback_trim, quality} = item.attrs;
+  if (item.attrs.reason_codes?.includes("invalid_curve")) {
+    return '<p class="empty">曲线参数无效，请核对冷天和暖天的温度设置。</p>';
+  }
   const pts = curve?.points;
   if (!Array.isArray(pts) || pts.length < 2) return '<p class="empty">暂无天气补偿曲线</p>';
   const marker = quality === "valid" && num(outdoor) !== null && num(item.state) !== null
     ? [num(outdoor), num(item.state)] : null;
-  const status = marker ? `室外 ${temp(marker[0], 1)} → 建议 <b>${temp(marker[1], 0)}</b>` : "当前室外读数不可用";
+  const bound = item.attrs.reason_codes?.includes("no_supply_slot") ? " · 无可执行档位" :
+    item.attrs.at_floor ? " · 已到最低档" : item.attrs.at_ceiling ? " · 已到最高档" : "";
+  const status = marker ? `室外 ${temp(marker[0], 1)} → 建议 <b>${suggestedTemp(item)}</b>${bound}` : "当前室外读数不可用";
   return `<div class="legend"><span><i></i>${curve.night ? "夜间" : "日间"}建议供水</span>
       <span>${status}</span><span>室温微调 ${temp(feedback_trim, 1)}</span></div>
     ${plot(width, pts[0][0], pts.at(-1)[0], [pts], [], t => temp(Number(t.toFixed(1))), marker)}
     <p>横轴为室外温度，纵轴为建议供水温度，已计入当前偏移和限温。</p>`;
 }
 
+// Match the boiler's legal steps within the configured range. Never clamp
+// back to a non-executable boundary (e.g. a 42.5°C limit on a 1°C grid).
+function snapSupply(value, low, high, step, origin) {
+  if (![value, low, high, step, origin].every(Number.isFinite) || step <= 0 || low > high) return null;
+  const index = v => Number(((v - origin) / step).toFixed(9));
+  const first = Math.ceil(index(low)), last = Math.floor(index(high));
+  if (first > last) return null;
+  const chosen = Math.min(last, Math.max(first, Math.floor(index(value) + .5)));
+  return Number((origin + chosen * step).toFixed(9));
+}
+
 // Preview only. Follow the same two anchors, offsets and bends as sensor._weather_curve.
-function curvePreview(draft, attrs, width, invalid) {
+function curvePreview(draft, saved, attrs, width, invalid) {
   const {outdoor_design:cold, outdoor_stop:warm, supply_design:hot, supply_eco:eco,
     supply_min:min, supply_max:max, night_offset:night, weather_feedback_max_trim:limit} = draft;
   const warning = message => `<strong>曲线预览</strong><p role="status">${message}</p>`;
   if (invalid) return warning("请补全参数并检查输入范围和步长。");
   if (warm <= cold) return warning("暖天室外温度需高于冷天室外温度。");
   if (min >= max) return warning("供水温度下限需低于上限。");
+  if (hot < eco) return warning("冷天供水温度不能低于暖天供水温度。");
   if ([hot, eco].some(v => v < min || v > max)) return warning("冷天和暖天供水温度都需在供水上下限内。");
 
-  const outdoor = attrs.quality === "valid" ? num(attrs.outdoor) : null;
-  const trim = draft.weather_feedback_enabled && outdoor !== null
+  const sameSource = draft.outdoor_temperature_entity === saved.outdoor_temperature_entity;
+  const sameBoiler = draft.boiler_entity === saved.boiler_entity;
+  const outdoor = sameSource && attrs.quality === "valid" ? num(attrs.outdoor) : null;
+  const sameCurve = ["outdoor_design", "outdoor_stop", "supply_design", "supply_eco", "supply_min", "supply_max", "night_offset"]
+    .every(key => draft[key] === saved[key]);
+  const trim = sameBoiler && sameCurve && draft.weather_feedback_enabled && outdoor !== null
     ? Math.max(-limit, Math.min(limit, num(attrs.feedback_trim) ?? 0)) : 0;
+  const origin = num(attrs.device_min), ceiling = num(attrs.device_max), step = num(attrs.device_step);
+  const ready = sameBoiler && origin !== null && ceiling !== null && step > 0;
+  const low = ready ? Math.max(min, origin) : min;
+  const high = ready ? Math.min(max, ceiling) : max;
+  if (ready && snapSupply(low, low, high, step, origin) === null) {
+    return warning("供水限值内没有锅炉可用档位，请检查设备范围与步长。");
+  }
   const slope = (eco - hot) / (warm - cold);
   if (!Number.isFinite(slope)) return warning("请检查冷天和暖天的室外温度差。");
   const start = Math.min(-20, cold, outdoor ?? cold);
@@ -521,8 +591,10 @@ function curvePreview(draft, attrs, width, invalid) {
   const lines = night ? [line(0), line(night)] : [line(0)];
   const isNight = attrs.weather_curve?.night === true;
   const marker = outdoor === null ? null : [outdoor, supply(outdoor, isNight ? night : 0), isNight && night !== 0];
+  const slot = marker && ready ? format(snapSupply(marker[1], low, high, step, origin), "°C") : "待核对设备";
   const status = marker
-    ? `室外 ${temp(outdoor)} → ${isNight ? "夜间" : "日间"}建议 <b>${temp(marker[1],0)}</b> · 室温微调 ${temp(trim)}`
+    ? `<span>室外 ${temp(outdoor)} → ${isNight ? "夜间" : "日间"}曲线 ${temp(marker[1])}</span>
+       <span>→ 可执行档位 <b>${slot}</b> · 室温微调 ${temp(trim)}</span>`
     : "当前室外读数不可用，仅展示基础曲线";
   return `<div class="legend"><strong>曲线预览</strong><span><i></i>${night ? "日间" : "日夜相同"}</span>
     ${night ? '<span><i class="back"></i>夜间</span>' : ""}</div>
@@ -582,6 +654,7 @@ const settingsCSS = `
   .curve-preview .legend strong { color: var(--ink); margin-right: auto }
   .curve-preview svg { display: block; width: 100%; height: auto; color: var(--muted); font-size: 11px }
   .settings .curve-preview p { margin-top: 3px }
+  .curve-preview p span { display: inline-block }
   .curve-fields,.feedback { grid-template-columns: repeat(2,minmax(0,1fr)) }
   .settings .feedback { border-top: 1px solid var(--line); padding-top: 8px; align-items: center }
   @container pilot (max-width:840px) {
@@ -619,6 +692,12 @@ const settingsCSS = `
   .room-editor details[open] summary { padding-bottom: 12px; color: var(--ink) }
   .room-editor .fields { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px 8px }
   .room-editor textarea { font-variant-numeric: tabular-nums; line-height: 1.7 }
+  .schedule-presets { display: flex; flex-wrap: wrap; gap: 5px }
+  .schedule-presets button { flex: 1; font-size: 12px; text-align: center; min-height: 31px;
+    padding: 4px 5px; border-radius: 8px; border: 1px solid var(--line); white-space: nowrap }
+  .schedule-presets button:hover,.schedule-presets button[aria-pressed=true] {
+    background: var(--soft); border-color: var(--icon) }
+  .schedule-presets button[aria-pressed=true] { font-weight: 650 }
   .room-tools { margin-top: 3px; border-top: 1px solid var(--line); padding-top: 10px }
   .help-field { position: relative }
   .no-hints .help-field :is(label,.range) { padding-top: 2px; gap: 5px }
@@ -684,13 +763,14 @@ const settingsCSS = `
   }
 `;
 
+const energyChangeNote = "更换室外温度实体、燃气表或修改度日基准温度后，本月暂停计算每度日用气量，下月重新统计。";
 const sections = {
   bindings: ["实体绑定", "选择热源与测温实体。供回水探头只用于监测，未安装的传感器可留空。"],
   weather: ["天气补偿", ""],
-  zones: ["房间与日程", ""],
+  zones: ["房间与日程", "模板仅填入本房间日程，保存后在自动模式生效。所有模板每天重复，包括周末。"],
   probes: ["探头参数", "探头阈值只影响监测与诊断。温差 ΔT 表示供水温度减去回水温度。"],
   diagnostics: ["诊断与恢复", "设置燃烧统计和控制恢复的时间间隔。"],
-  energy: ["能耗统计", "选择全屋燃气表后统计用气量与采暖度日。读数可能包含生活热水和烹饪用气。"],
+  energy: ["能耗统计", "全屋用气量可能包含生活热水和烹饪用气。" + energyChangeNote],
 };
 const checks = {
   verify_set_hvac_mode_heating_only:"已确认关闭采暖不影响生活热水",
@@ -702,7 +782,7 @@ const checks = {
 const defaults = {
   bindings: {outdoor_stale_minutes:90},
   weather: {outdoor_design:0, supply_design:45, outdoor_stop:15, supply_eco:40,
-    supply_min:35, supply_max:55, night_offset:0, weather_feedback_enabled:true, weather_feedback_max_trim:3},
+    supply_min:35, supply_max:55, night_offset:0, weather_feedback_enabled:false, weather_feedback_max_trim:3},
   room: {target_step:.5, tolerance:.2, min_temp:16, max_temp:26, override_policy:"next_schedule",
     override_minutes:120, cold_adjustment:false, aux_load:false},
   probes: {probe_stale_seconds:900, probe_frozen_seconds:3600, delta_t_window_seconds:3600,
@@ -712,7 +792,7 @@ const defaults = {
 };
 const hints = {
   boiler_entity:"选择控制采暖供水的热源。",
-  burner_state_entity:"用于统计点火次数和燃烧时长。",
+  burner_state_entity:"请选择独立采暖燃烧实体，用于统计采暖点火和判断室温微调条件。",
   supply_probe_entity:"测量流向房间的水温，可留空。",
   return_temp_entity:"测量流回热源的水温，可留空。",
   outdoor_temperature_entity:"天气补偿使用这只传感器的读数。",
@@ -728,7 +808,7 @@ const hints = {
   supply_eco:"暖天参考气温对应的水温。",
   supply_min:"建议水温不会低于此值。",
   supply_max:"请按设备和地暖设计上限设置。",
-  weather_feedback_enabled:"根据房间偏冷或偏热修正曲线。",
+  weather_feedback_enabled:"建议先用静态曲线观察。确认采暖燃烧和水温回读后，再按需开启微调。",
   weather_feedback_max_trim:"限制室温反馈能上调或下调的度数。",
   entity_id:"选择该房间的温控器。",
   name:"总览中显示的名称。",
@@ -740,7 +820,7 @@ const hints = {
   override_policy:"手动调温后何时恢复。",
   override_minutes:"仅固定时长策略使用。",
   cold_adjustment:"寒潮时允许提高目标。",
-  aux_load:"允许分担采暖负载。",
+  aux_load:"可辅助分担负荷，可能增加用气。不能替代最小流量核验。",
   slots:"06:00=22 表示早上六点调到 22°C。用换行或 / 分隔，留空恢复默认日程。",
   probe_stale_seconds:"超过此时间未更新，将忽略该探头读数。",
   probe_frozen_seconds:"读数持续不变超过此时间，燃烧时判为卡死。",
@@ -755,6 +835,12 @@ const hints = {
 };
 const hint = key => `<small class="hint">${hints[key]}</small>`;
 const diagnosticBadge = '<span class="diagnostic-badge">仅用于诊断</span>';
+
+const schedulePresets = [
+  ["恒温舒适", "00:00=21"],
+  ["轻度节能", "06:00=21 / 23:00=20"],
+  ["工作日节能", "06:00=21 / 09:00=19.5 / 17:00=21 / 23:00=19.5"],
+];
 
 const curvePresets = [
   ["温和", "室温常偏高", 42],
@@ -839,6 +925,10 @@ function formFields(hass, data, section) {
       </div>`).join("");
     case "room": return [
       choice("mode", "运行模式", {auto:"自动（日程）",comfort:"舒适",eco:"节能",away:"外出",manual:"手动"}),
+      `<div class="schedule-presets" role="group" aria-label="每日作息模板">
+        ${schedulePresets.map(([name, slots], i) =>
+          `<button type="button" data-schedule="${i}" aria-pressed="${data.slots === slots}" title="${slots}">${name}</button>`).join("")}
+      </div>`,
       `<label>每日时间与温度<textarea name="slots" rows="2" placeholder="06:00=22 / 22:00=19">${esc(data.slots)}</textarea>${hint("slots")}</label>`,
       `<details ${data.entity_id && data.name ? "" : "open"}><summary>温控器与高级设置</summary><div class="fields">`,
       binding("entity_id", "温控器", "climate"),
@@ -1055,6 +1145,11 @@ class ClimatePilotPanel extends HTMLElement {
     if (input.type === "checkbox") value = input.checked;
     if (input.tagName === "SELECT" && !value) value = null;
     obj[input.name] = value;
+    if (input.name === "slots") {
+      for (const button of zone.querySelectorAll("[data-schedule]")) {
+        button.setAttribute("aria-pressed", String(schedulePresets[button.dataset.schedule][1] === value));
+      }
+    }
     if (input.name === "boiler_entity") {
       for (const key of Object.keys(checks)) {
         this.draft[key] = false;
@@ -1105,6 +1200,10 @@ class ClimatePilotPanel extends HTMLElement {
       this.section = button.dataset.section;
       this.renderEditor();
       this.scrollTop = 0;
+    } else if (button.dataset.schedule !== undefined) {
+      const field = button.closest("[data-zone]").querySelector("[name=slots]");
+      field.value = schedulePresets[button.dataset.schedule][1];
+      this.editField(field);
     } else if (button.dataset.preset !== undefined && !button.disabled) {
       const {points} = curvePresets[button.dataset.preset];
       for (const [key, value] of Object.entries(points)) {
@@ -1253,11 +1352,10 @@ class ClimatePilotPanel extends HTMLElement {
     if (!this.editor.hidden) {
       const preview = this.editor.querySelector(".curve-preview");
       if (!preview) return;
-      const sameSource = this.draft.outdoor_temperature_entity === this.snapshot.settings.outdoor_temperature_entity;
-      const attrs = sameSource ? entity(this.ha.states, SUGGESTION).attrs : {};
+      const attrs = entity(this.ha.states, SUGGESTION, true).attrs;
       const invalid = !!this.editor.querySelector("input:invalid") ||
         Object.keys(defaults.weather).some(key => this.draft[key] == null);
-      const html = curvePreview(this.draft, attrs, preview.clientWidth - 24, invalid);
+      const html = curvePreview(this.draft, this.snapshot.settings, attrs, preview.clientWidth - 24, invalid);
       if (this.preview?.node !== preview || this.preview.html !== html) {
         preview.innerHTML = html;
         this.preview = {node:preview, html};
@@ -1267,11 +1365,8 @@ class ClimatePilotPanel extends HTMLElement {
     const chart = this.main.querySelector(".chart");
     if (!chart || !this.ha || this.main.hidden) return;
     const width = chart.parentElement.clientWidth;
-    const item = entity(this.ha.states, SUGGESTION);
     // The configured curve exists even before the first outdoor reading.
-    if (this.ha.states[SUGGESTION]?.state === "unknown") {
-      item.attrs = this.ha.states[SUGGESTION].attributes ?? {};
-    }
+    const item = entity(this.ha.states, SUGGESTION, true);
     const tab = this.tab || (this.ids.length ? "history" : "weather");
     for (const button of this.main.querySelectorAll(".tabs button")) {
       button.setAttribute("aria-pressed", String(button.id === tab));

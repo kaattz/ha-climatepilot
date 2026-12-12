@@ -293,7 +293,15 @@ class SuggestedSupplyTempSensor(_SystemDiagnosticSensor):
         compensation = self.coordinator.compensation
         weather = self.coordinator.weather
         trim = compensation.feedback_trim if compensation else weather.feedback_trim
+        caps = self.coordinator.state_machine.capabilities
         attributes = {
+            "device_min": caps.min_temp if caps else None,
+            "device_max": caps.max_temp if caps else None,
+            "device_step": caps.target_step if caps else None,
+            "supply_readback_pending": self.coordinator.supply_readback_pending,
+            "supply_readback_mismatch": self.coordinator.supply_readback_mismatch,
+            "last_commanded_supply": self.coordinator.last_commanded_supply,
+            "feedback_blocked_reason": self.coordinator.feedback_blocked_reason,
             "summary": self.coordinator.supply_summary,
             "base_suggested": compensation.base_suggested if compensation else None,
             "feedback_trim": trim,
@@ -312,6 +320,11 @@ class SuggestedSupplyTempSensor(_SystemDiagnosticSensor):
         return {
             **attributes,
             "outdoor": compensation.outdoor,
+            "effective_min": compensation.effective_min,
+            "effective_max": compensation.effective_max,
+            "executable_suggested": compensation.executable_suggested,
+            "at_floor": compensation.at_floor,
+            "at_ceiling": compensation.at_ceiling,
             "quality": compensation.quality,
             "should_apply": compensation.should_apply,
             "reason_codes": list(compensation.reason_codes),
@@ -940,6 +953,7 @@ class EffectiveSetpointSensor(ClimatePilotZoneEntity, SensorEntity):
         decision = self.coordinator.zone_decisions.get(self._zone_id)
         attributes: dict[str, Any] = {
             "summary": self.coordinator.zone_summary(self._zone_id),
+            "hvac_mode": self.zone.hvac_mode,
             "actual_setpoint": self.zone.actual_setpoint,
             "feedback_quality": self.zone.feedback_quality,
         }
@@ -1078,6 +1092,7 @@ class ComfortVerdictSensor(ClimatePilotZoneEntity, SensorEntity):
         if verdict is None:
             return {"evaluated": False}
         attributes = dict(verdict.as_dict())
+        attributes["hvac_mode"] = self.zone.hvac_mode
         attributes["evaluated"] = True
         return attributes
 
@@ -1283,7 +1298,11 @@ class DegreeDaysThisMonthSensor(_EnergySensor):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        return {"base_c": self._reading("base_c")}
+        return {
+            "base_c": self._reading("base_c"),
+            "coverage_this_month": self._reading("coverage_this_month"),
+            "month_trusted": self._reading("month_degree_days_trusted"),
+        }
 
 
 class GasPerDegreeDaySensor(_EnergySensor):
@@ -1316,6 +1335,11 @@ class GasPerDegreeDaySensor(_EnergySensor):
             # Mirrors `is_power_measurement = False` on the V0.3 probe entities: an
             # explicit marker so no consumer can mistake this for boiler performance.
             "is_efficiency_measurement": False,
+            "coverage_this_month": self._reading("coverage_this_month"),
+            "month_trusted": self._reading("month_degree_days_trusted"),
+            "month_misaligned": self._reading("month_misaligned"),
+            "month_reset": self._reading("month_reset"),
+            "meter_reset_detected": self._reading("meter_reset_detected"),
             "base_c": self._reading("base_c"),
             "gas_this_month": self._reading("gas_this_month"),
             "degree_days_this_month": self._reading("degree_days_this_month"),
