@@ -563,3 +563,299 @@ async def test_state_payload_is_serialisable_and_complete(hass):
 
     json.dumps(payload)  # must be JSON-serialisable for Store
     assert payload["zones"]["living_room"]["manual_override"]["value"] == 21.5
+
+
+# ---------------------------------------------------------------------------
+# V0.5.2 regressions: off-season revoke, read-only supply guard, suggest mode,
+# custom action watch, and active FSM wakeup scheduling
+# ---------------------------------------------------------------------------
+
+
+async def test_pause_and_season_off_actually_revokes_boiler_heat_request(hass):
+    """P0 regression: pausing / turning heating season off must send ``off``.
+
+    Previously the FSM emitted ``DECISION_REVOKE_HEAT`` and cleared its own
+    ``_heat_requested`` flag, while the coordinator skipped the write because
+    ``heat_source_enabled`` was False in ``paused`` mode.
+    """
+    from custom_components.climatepilot.const import CONTROL_MODE_PAUSED
+
+    coordinator, _ = build(
+        hass,
+        **{
+            CONF_VERIFY_HEATING_ONLY: True,
+            CONF_VERIFY_SUPPLY_TEMP: True,
+            CONF_VERIFY_MIN_FLOW: True,
+            CONF_CONTROL_MODE: CONTROL_MODE_COORDINATE,
+        },
+    )
+    coordinator._started_at = T0 - timedelta(hours=1)
+    # Start boiler from ``off`` so our FSM owns the heat request.
+    set_state(
+        hass,
+        BOILER,
+        "off",
+        {
+            "hvac_modes": ["heat", "auto", "dry", "off"],
+            "min_temp": 40,
+            "max_temp": 82,
+            "target_temp_step": 1,
+            "current_temperature": None,
+            "temperature": 40,
+            "hvac_action": "off",
+        },
+    )
+
+    moment = T0
+    for offset in range(0, 420, 30):
+        moment = T0 + timedelta(seconds=offset)
+        await run_cycle(coordinator, moment)
+        if coordinator.state_machine.heat_requested:
+            break
+
+    assert coordinator.state_machine.heat_requested is True
+    # Boiler is now running in heat mode.
+    set_state(
+        hass,
+        BOILER,
+        "heat",
+        {
+            "hvac_modes": ["heat", "auto", "dry", "off"],
+            "min_temp": 40,
+            "max_temp": 82,
+            "target_temp_step": 1,
+            "current_temperature": None,
+            "temperature": 42,
+            "hvac_action": "heating",
+        },
+    )
+    hass._climatepilot_calls.clear()
+
+    # Turn heating season off -> paused mode.
+    coordinator.control_mode = CONTROL_MODE_PAUSED
+    await run_cycle(coordinator, moment + timedelta(seconds=10))
+
+    mode_writes = [
+        data
+        for service, data in calls_to(hass, "climate")
+        if service == "set_hvac_mode" and data.get("entity_id") == BOILER
+    ]
+    assert mode_writes == [{"entity_id": BOILER, "hvac_mode": "off"}]
+    assert coordinator.state_machine.heat_requested is False
+
+
+async def test_failed_revoke_preserves_request_and_retries(hass):
+    """If delivering ``off`` fails transiently, keep the obligation and retry."""
+    from custom_components.climatepilot.const import CONTROL_MODE_PAUSED
+
+    coordinator, _ = build(
+        hass,
+        **{
+            CONF_VERIFY_HEATING_ONLY: True,
+            CONF_VERIFY_SUPPLY_TEMP: True,
+            CONF_VERIFY_MIN_FLOW: True,
+            CONF_CONTROL_MODE: CONTROL_MODE_COORDINATE,
+        },
+    )
+    coordinator._started_at = T0 - timedelta(hours=1)
+    # Drive FSM into holding our own request.
+    moment = T0
+    for offset in range(0, 420, 30):
+        moment = T0 + timedelta(seconds=offset)
+        await run_cycle(coordinator, moment)
+        if coordinator.state_machine.heat_requested:
+            break
+    assert coordinator.state_machine.heat_requested is True
+
+    # Pause while the adapter write fails.
+    coordinator.control_mode = CONTROL_MODE_PAUSED
+    with patch.object(
+        coordinator.adapter, "async_set_hvac_mode", AsyncMock(return_value=False)
+    ):
+        await run_cycle(coordinator, moment + timedelta(seconds=10))
+
+    assert coordinator.state_machine.heat_requested is True
+    assert coordinator._revoke_retry_at is not None
+
+    # Next cycle succeeds -> boiler turned off and retry state cleared.
+    hass._climatepilot_calls.clear()
+    await run_cycle(coordinator, moment + timedelta(seconds=45))
+    mode_writes = [
+        data
+        for service, data in calls_to(hass, "climate")
+        if service == "set_hvac_mode" and data.get("entity_id") == BOILER
+    ]
+    assert mode_writes == [{"entity_id": BOILER, "hvac_mode": "off"}]
+    assert coordinator.state_machine.heat_requested is False
+    assert coordinator._revoke_retry_at is None
+
+
+async def test_manual_supply_temperature_refused_in_observe_paused_and_grace(hass):
+    """P0 regression: manual supply writes must obey observe/paused/grace gates."""
+    from custom_components.climatepilot.const import CONTROL_MODE_PAUSED
+
+    for mode, past_grace in (
+        (CONTROL_MODE_OBSERVE, True),
+        (CONTROL_MODE_PAUSED, True),
+        (CONTROL_MODE_COORDINATE, False),
+    ):
+        hass._climatepilot_calls.clear()
+        coordinator, _ = build(
+            hass,
+            **{
+                CONF_VERIFY_HEATING_ONLY: True,
+                CONF_VERIFY_SUPPLY_TEMP: True,
+                CONF_VERIFY_MIN_FLOW: True,
+                CONF_CONTROL_MODE: mode,
+            },
+        )
+        coordinator._started_at = T0 - timedelta(hours=1) if past_grace else T0
+        pin_clock(coordinator, T0 + timedelta(seconds=5))
+        await coordinator.async_set_supply_temperature(48.0)
+        assert calls_to(hass, "climate") == [], (
+            f"supply write should be refused for mode={mode}, past_grace={past_grace}"
+        )
+
+    # Coordinate mode past grace with verified semantics IS permitted.
+    hass._climatepilot_calls.clear()
+    coordinator, _ = build(
+        hass,
+        **{
+            CONF_VERIFY_HEATING_ONLY: True,
+            CONF_VERIFY_SUPPLY_TEMP: True,
+            CONF_VERIFY_MIN_FLOW: True,
+            CONF_CONTROL_MODE: CONTROL_MODE_COORDINATE,
+        },
+    )
+    coordinator._started_at = T0 - timedelta(hours=1)
+    pin_clock(coordinator, T0)
+    await coordinator.async_set_supply_temperature(48.0)
+    assert calls_to(hass, "climate") == [
+        ("set_temperature", {"entity_id": BOILER, "temperature": 48.0})
+    ]
+
+
+async def test_weather_suggest_mode_never_writes_supply_temperature(hass):
+    """``weather_mode=suggest`` must compute suggestions without writing boiler temp."""
+    from custom_components.climatepilot.const import WEATHER_MODE_SUGGEST
+
+    coordinator, _ = build(
+        hass,
+        **{
+            CONF_VERIFY_HEATING_ONLY: True,
+            CONF_VERIFY_SUPPLY_TEMP: True,
+            CONF_VERIFY_MIN_FLOW: True,
+            CONF_CONTROL_MODE: CONTROL_MODE_COORDINATE,
+            CONF_WEATHER_MODE: WEATHER_MODE_SUGGEST,
+        },
+    )
+    coordinator._started_at = T0 - timedelta(hours=1)
+    set_state(
+        hass,
+        BOILER,
+        "off",
+        {
+            "hvac_modes": ["heat", "auto", "dry", "off"],
+            "min_temp": 40,
+            "max_temp": 82,
+            "target_temp_step": 1,
+            "current_temperature": None,
+            "temperature": 40,
+            "hvac_action": "off",
+        },
+    )
+
+    for offset in range(0, 420, 30):
+        await run_cycle(coordinator, T0 + timedelta(seconds=offset))
+
+    boiler_calls = [
+        (service, data)
+        for service, data in calls_to(hass, "climate")
+        if data.get("entity_id") == BOILER
+    ]
+    assert any(service == "set_hvac_mode" for service, _ in boiler_calls)
+    assert not any(service == "set_temperature" for service, _ in boiler_calls), (
+        f"suggest mode must not write boiler supply temperature, saw {boiler_calls}"
+    )
+
+
+async def test_custom_hvac_action_entity_is_watched_on_control_path(hass):
+    """Zones using a separate demand entity must wake up when that entity flips."""
+    opts = full_options()
+    opts[CONF_ZONES][0]["hvac_action_entity"] = "binary_sensor.living_valve_demand"
+    coordinator, _ = build(hass, **{CONF_ZONES: opts[CONF_ZONES]})
+
+    control_watched: set[str] = set()
+
+    def _capture(_hass, entity_ids, callback_fn):
+        if callback_fn == coordinator._handle_state_event:
+            control_watched.update(entity_ids)
+        return MagicMock()
+
+    with (
+        patch(
+            "custom_components.climatepilot.coordinator.async_track_state_change_event",
+            _capture,
+        ),
+        patch(
+            "custom_components.climatepilot.coordinator.async_track_time_interval",
+            MagicMock(),
+        ),
+        patch(
+            "custom_components.climatepilot.coordinator.async_call_later",
+            MagicMock(return_value=MagicMock()),
+        ),
+    ):
+        coordinator.async_setup_listeners()
+
+    assert "binary_sensor.living_valve_demand" in control_watched
+
+
+async def test_coordinator_schedules_active_wakeup_for_fsm_waits(hass):
+    """FSM waits must schedule ``async_call_later`` instead of waiting 15 minutes."""
+    coordinator, _ = build(
+        hass,
+        **{
+            CONF_VERIFY_HEATING_ONLY: True,
+            CONF_VERIFY_SUPPLY_TEMP: True,
+            CONF_VERIFY_MIN_FLOW: True,
+            CONF_CONTROL_MODE: CONTROL_MODE_COORDINATE,
+        },
+    )
+    # Use real listener shutdown so we also verify timer cleanup.
+    coordinator.async_shutdown_listeners = (
+        ClimatePilotCoordinator.async_shutdown_listeners.__get__(coordinator)
+    )
+    coordinator._started_at = T0 - timedelta(hours=1)
+    pin_clock(coordinator, T0)
+
+    scheduled: list[tuple[float, MagicMock]] = []
+
+    def _fake_call_later(_hass, delay, _action):
+        cancel = MagicMock()
+        scheduled.append((delay, cancel))
+        return cancel
+
+    with (
+        patch(
+            "custom_components.climatepilot.coordinator.async_track_state_change_event",
+            MagicMock(return_value=MagicMock()),
+        ),
+        patch(
+            "custom_components.climatepilot.coordinator.async_track_time_interval",
+            MagicMock(return_value=MagicMock()),
+        ),
+        patch(
+            "custom_components.climatepilot.coordinator.async_call_later",
+            _fake_call_later,
+        ),
+    ):
+        coordinator.async_setup_listeners()
+        # First cycle enters demand_on_debounce (60s) -> must schedule ~60.5s wakeup.
+        await run_cycle(coordinator, T0)
+        assert scheduled, "FSM wait must arm an active wakeup timer"
+        delay, cancel_handle = scheduled[-1]
+        assert 55.0 <= delay <= 65.0
+
+        coordinator.async_shutdown_listeners()
+        cancel_handle.assert_called_once()

@@ -65,6 +65,12 @@ _SECONDS_PER_HOUR = 3600.0
 #: Seconds in a day, the denominator for the coverage figure.
 _SECONDS_PER_DAY = 86400.0
 
+#: Default maximum believable gap between two consecutive observations (90 min,
+#: aligned with ``DEFAULT_WEATHER_STALE_AFTER``). A longer silence indicates an
+#: outage or suspended host: the interval is skipped rather than integrated at
+#: the recovery temperature, so ``coverage_today`` honestly exposes the hole.
+DEFAULT_ENERGY_MAX_GAP_SECONDS = 5400.0
+
 
 def _finite(value: Any) -> float | None:
     """Return ``value`` as a finite float, or ``None``.
@@ -201,9 +207,24 @@ class EnergyMonitor:
     at any time - the engine simply records less.
     """
 
-    def __init__(self, base_c: float = DEFAULT_DEGREE_DAY_BASE_C) -> None:
+    def __init__(
+        self,
+        base_c: float = DEFAULT_DEGREE_DAY_BASE_C,
+        *,
+        meter_entity: str | None = None,
+        max_gap_seconds: float | None = DEFAULT_ENERGY_MAX_GAP_SECONDS,
+    ) -> None:
         base = _finite(base_c)
         self.base_c = DEFAULT_DEGREE_DAY_BASE_C if base is None else base
+        self._meter_entity: str | None = (
+            meter_entity.strip()
+            if isinstance(meter_entity, str) and meter_entity.strip()
+            else None
+        )
+        max_gap = _finite(max_gap_seconds)
+        self._max_gap_seconds: float | None = (
+            max_gap if (max_gap is not None and max_gap > 0.0) else None
+        )
 
         self._day: _DayAccumulator | None = None
         self._month: _MonthAccumulator | None = None
@@ -282,20 +303,25 @@ class EnergyMonitor:
         self._last_note = now
 
     def _elapsed_seconds(self, now: datetime) -> float:
-        """Seconds since the previous observation, clamped to a sane window.
+        """Seconds since the previous observation, rejecting outage holes.
 
         The first call has no predecessor, so nothing is accumulated - there is
         no interval to integrate over.
 
-        A very long gap (an outage, a suspended laptop) is clamped rather than
-        integrated across, because spreading one reading over several days would
-        invent weather that was never measured. The clamp is one day; the
-        coverage figure and the "yesterday" guard are what expose the hole.
+        A multi-day silence or a gap exceeding ``max_gap_seconds`` (an outage,
+        a powered-off host) returns ``0.0`` rather than integrating across the
+        missing period at the recovery reading: inventing weather during an
+        outage would inflate degree-days and falsely mark an incomplete day as
+        100% covered and trusted.
         """
         if self._last_note is None:
             return 0.0
         delta = (now - self._last_note).total_seconds()
         if delta <= 0:
+            return 0.0
+        if (now.date() - self._last_note.date()).days > 1:
+            return 0.0
+        if self._max_gap_seconds is not None and delta > self._max_gap_seconds:
             return 0.0
         return min(delta, _SECONDS_PER_DAY)
 
@@ -415,6 +441,7 @@ class EnergyMonitor:
     def _persist_payload(self) -> dict[str, Any]:
         return {
             "base_c": self.base_c,
+            "meter_entity": self._meter_entity,
             "day": None if self._day is None else self._day.to_dict(),
             "month": None if self._month is None else self._month.to_dict(),
             "prev_day": None if self._prev_day is None else self._prev_day.to_dict(),
@@ -434,6 +461,15 @@ class EnergyMonitor:
         payload written by an older build (or hand-edited) must not break setup.
         Anything unparseable is dropped rather than guessed at, leaving a clean
         cold start - which is visible as ``None`` readings rather than wrong ones.
+
+        The currently configured ``base_c`` and ``meter_entity`` always win over
+        the stored metadata:
+
+        * if ``base_c`` changed, old degree-day totals are discarded so values
+          integrated against two different base temperatures are never mixed;
+        * if ``meter_entity`` changed (when both stored and current are known),
+          old meter baselines are discarded so switching to a meter with a
+          higher cumulative total cannot fabricate a huge usage spike.
         """
         self._day = None
         self._month = None
@@ -450,9 +486,11 @@ class EnergyMonitor:
         if not isinstance(payload, dict):
             payload = data
 
-        base = _finite(payload.get("base_c"))
-        if base is not None:
-            self.base_c = base
+        stored_base = _finite(payload.get("base_c"))
+        raw_meter = payload.get("meter_entity")
+        stored_meter = (
+            raw_meter.strip() if isinstance(raw_meter, str) and raw_meter.strip() else None
+        )
 
         self._day = _DayAccumulator.from_dict(payload.get("day"))
         self._month = _MonthAccumulator.from_dict(payload.get("month"))
@@ -467,3 +505,31 @@ class EnergyMonitor:
                 self._last_note = datetime.fromisoformat(raw_note)
             except ValueError:
                 self._last_note = None
+
+        if stored_base is not None and abs(stored_base - self.base_c) > 1e-6:
+            # Base temperature changed: keep same-meter gas totals, but discard
+            # degree-day accumulators computed against the previous base.
+            for day_acc in (self._day, self._prev_day):
+                if day_acc is not None:
+                    day_acc.degree_days = 0.0
+                    day_acc.covered_seconds = 0.0
+                    day_acc.samples = 0
+            for month_acc in (self._month, self._prev_month):
+                if month_acc is not None:
+                    month_acc.degree_days = 0.0
+                    month_acc.covered_seconds = 0.0
+            self._last_note = None
+
+        if (
+            stored_meter is not None
+            and self._meter_entity is not None
+            and stored_meter != self._meter_entity
+        ):
+            # Switched to a different gas meter entity: discard previous meter's
+            # baselines so a higher-reading meter does not create a fake delta.
+            for acc in (self._day, self._month, self._prev_day, self._prev_month):
+                if acc is not None:
+                    acc.gas_start = None
+                    acc.gas_last = None
+            self._last_gas_total = None
+            self._meter_reset = False

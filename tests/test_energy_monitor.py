@@ -453,16 +453,18 @@ def test_restore_preserves_progress_within_the_day() -> None:
 
     The store is written on every audit, so a restart a few times a day is
     normal; losing the day's progress each time would make the daily figure
-    depend on uptime.
+    depend on uptime. Samples arrive hourly here (inside the 90-minute outage
+    threshold) to represent normal continuous operation across a mid-day restart.
     """
     monitor = EnergyMonitor(base_c=BASE)
-    monitor.note(at(2026, 1, 1, 0), outdoor_temp=5.0, gas_total=100.0)
-    monitor.note(at(2026, 1, 1, 6), outdoor_temp=5.0, gas_total=103.0)
+    for hour in range(7):  # 00:00 .. 06:00 (6 hours)
+        monitor.note(at(2026, 1, 1, hour), outdoor_temp=5.0, gas_total=100.0 + hour * 0.5)
     saved = monitor.snapshot(at(2026, 1, 1, 6))
 
     restored = EnergyMonitor(base_c=BASE)
     restored.restore(saved)
-    restored.note(at(2026, 1, 1, 12), outdoor_temp=5.0, gas_total=106.0)
+    for hour in range(7, 13):  # 07:00 .. 12:00 (6 more hours)
+        restored.note(at(2026, 1, 1, hour), outdoor_temp=5.0, gas_total=100.0 + hour * 0.5)
 
     snap = restored.snapshot(at(2026, 1, 1, 12))
     assert snap["gas_today"] == pytest.approx(6.0, abs=0.01)
@@ -503,6 +505,108 @@ def test_snapshot_is_json_serialisable() -> None:
 
     encoded = json.dumps(monitor.snapshot(at(2026, 1, 1, 7)))
     assert json.loads(encoded)["gas_today"] == pytest.approx(3.0, abs=0.01)
+
+
+# ---------------------------------------------------------------------------
+# V0.5.2 regressions: config changes and outage coverage honesty
+# ---------------------------------------------------------------------------
+
+
+def test_restore_keeps_new_base_c_and_resets_degree_days_when_base_changes() -> None:
+    """Changing ``base_c`` must take effect and not mix two degree-day scales."""
+    monitor = EnergyMonitor(base_c=15.5, meter_entity="sensor.gas_a")
+    for hour in range(5):
+        monitor.note(at(2026, 1, 1, hour), outdoor_temp=5.0, gas_total=100.0 + hour)
+    saved = monitor.snapshot_persist()
+
+    # User updates degree-day base to 18.0 C on the same meter.
+    updated = EnergyMonitor(base_c=18.0, meter_entity="sensor.gas_a")
+    updated.restore(saved)
+
+    snap = updated.snapshot(at(2026, 1, 1, 4))
+    assert snap["base_c"] == 18.0
+    assert snap["degree_days_today"] == 0.0
+    assert snap["degree_days_this_month"] == 0.0
+    assert snap["coverage_today"] == 0.0
+    # Same gas meter: accumulated gas stays intact.
+    assert snap["gas_today"] == pytest.approx(4.0, abs=0.01)
+
+
+def test_restore_resets_gas_baselines_when_meter_entity_changes() -> None:
+    """Switching to a higher-reading meter must not fabricate a massive spike."""
+    old = EnergyMonitor(base_c=BASE, meter_entity="sensor.gas_old")
+    old.note(at(2026, 1, 1, 0), outdoor_temp=5.0, gas_total=500.0)
+    old.note(at(2026, 1, 1, 1), outdoor_temp=5.0, gas_total=502.0)
+    saved = old.snapshot_persist()
+
+    swapped = EnergyMonitor(base_c=BASE, meter_entity="sensor.gas_new")
+    swapped.restore(saved)
+    # First reading from the new meter is much larger than the old meter's 502.
+    swapped.note(at(2026, 1, 1, 2), outdoor_temp=5.0, gas_total=1200.0)
+    swapped.note(at(2026, 1, 1, 3), outdoor_temp=5.0, gas_total=1201.5)
+
+    snap = swapped.snapshot(at(2026, 1, 1, 3))
+    assert snap["gas_today"] == pytest.approx(1.5, abs=0.01)
+    assert snap["gas_this_month"] == pytest.approx(1.5, abs=0.01)
+    assert snap["gas_yesterday"] is None
+    assert snap["gas_previous_month"] is None
+    # Degree-days from before the meter swap are unaffected.
+    assert snap["degree_days_today"] > 0.0
+
+
+def test_restore_is_backward_compatible_with_v051_payload_without_meter_entity() -> None:
+    """Payloads saved before v0.5.2 lack ``meter_entity`` and must restore cleanly."""
+    monitor = EnergyMonitor(base_c=BASE, meter_entity="sensor.gas_main")
+    monitor.note(at(2026, 1, 1, 0), outdoor_temp=5.0, gas_total=100.0)
+    monitor.note(at(2026, 1, 1, 1), outdoor_temp=5.0, gas_total=103.0)
+    legacy = monitor.snapshot_persist()
+    legacy.pop("meter_entity", None)
+
+    restored = EnergyMonitor(base_c=BASE, meter_entity="sensor.gas_main")
+    restored.restore(legacy)
+    restored.note(at(2026, 1, 1, 2), outdoor_temp=5.0, gas_total=105.0)
+
+    assert restored.snapshot(at(2026, 1, 1, 2))["gas_today"] == pytest.approx(5.0, abs=0.01)
+
+
+def test_long_outage_within_same_day_is_not_counted_as_full_coverage() -> None:
+    """A 6-hour power cut must lower coverage rather than fabricating weather."""
+    monitor = EnergyMonitor(base_c=BASE)
+    for step in range(9):  # 00:00 .. 02:00 every 15 min
+        monitor.note(at(2026, 1, 1, 0) + timedelta(minutes=15 * step), outdoor_temp=5.0, gas_total=100.0)
+    # 6-hour outage: 02:00 -> 08:00.
+    monitor.note(at(2026, 1, 1, 8, 0), outdoor_temp=5.0, gas_total=100.0)
+    monitor.note(at(2026, 1, 1, 8, 15), outdoor_temp=5.0, gas_total=100.0)
+
+    snap = monitor.snapshot(at(2026, 1, 1, 8, 15))
+    # Only 2.25 h of 8.25 h were observed (~27%), never 100%.
+    assert snap["coverage_today"] == pytest.approx(2.25 / 8.25, abs=0.02)
+    assert snap["degree_days_trusted"] is False
+
+
+def test_multi_day_outage_recovery_does_not_report_100_percent_coverage() -> None:
+    """Recovering at 06:00 after a 2-day outage must not claim 100% coverage."""
+    monitor = EnergyMonitor(base_c=BASE)
+    monitor.note(at(2026, 1, 1, 10, 0), outdoor_temp=5.0, gas_total=100.0)
+    # Offline until Jan 3 06:00.
+    monitor.note(at(2026, 1, 3, 6, 0), outdoor_temp=5.0, gas_total=120.0)
+
+    snap = monitor.snapshot(at(2026, 1, 3, 6, 0))
+    assert snap["degree_days_today"] == 0.0
+    assert snap["coverage_today"] == 0.0
+    assert snap["degree_days_trusted"] is False
+
+
+def test_overnight_outage_recovery_does_not_report_100_percent_coverage() -> None:
+    """A 12-hour overnight outage across midnight must not be credited to today."""
+    monitor = EnergyMonitor(base_c=BASE)
+    monitor.note(at(2026, 1, 1, 18, 0), outdoor_temp=5.0, gas_total=100.0)
+    monitor.note(at(2026, 1, 2, 6, 0), outdoor_temp=5.0, gas_total=105.0)
+
+    snap = monitor.snapshot(at(2026, 1, 2, 6, 0))
+    assert snap["degree_days_today"] == 0.0
+    assert snap["coverage_today"] == 0.0
+    assert snap["degree_days_trusted"] is False
 
 
 # ---------------------------------------------------------------------------

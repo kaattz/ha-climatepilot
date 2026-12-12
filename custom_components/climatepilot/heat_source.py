@@ -204,10 +204,31 @@ class HeatSourceStateMachine:
     def can_write_supply(self) -> bool:
         """True when an explicit supply-temperature write is permitted.
 
-        Requires known capabilities, verified semantics and a non-degraded FSM.
+        Requires known capabilities, verified semantics and a non-degraded,
+        non-observe FSM.  The coordinator additionally enforces coordinate mode
+        and startup grace before performing any write.
         """
         caps = self._capabilities
-        return caps is not None and caps.semantics_verified and self._state != FSM_DEGRADED
+        return (
+            caps is not None
+            and caps.semantics_verified
+            and self._state not in (FSM_DEGRADED, FSM_OBSERVE)
+        )
+
+    @property
+    def heat_requested(self) -> bool:
+        """True while our own heat request is still outstanding."""
+        return self._heat_requested
+
+    def note_revoke_failed(self) -> None:
+        """Restore our request flag when an issued revoke write failed.
+
+        ``_revoke`` clears ``_heat_requested`` assuming the write succeeds so
+        pure state-machine evaluation stays idempotent; if the I/O layer fails
+        to deliver ``off`` to the boiler, calling this preserves the obligation
+        to try again instead of silently abandoning a running boiler.
+        """
+        self._heat_requested = True
 
     @property
     def state(self) -> str:
@@ -391,6 +412,7 @@ class HeatSourceStateMachine:
                     boiler_mode,
                     supply,
                     extra_reasons=(REASON_DEMAND_DEBOUNCE,),
+                    wait_seconds=cfg.demand_off_debounce - waited,
                 )
             self._state = FSM_IDLE
             return _decision(

@@ -25,6 +25,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, callback
 from homeassistant.helpers.debounce import Debouncer
 from homeassistant.helpers.event import (
+    async_call_later,
     async_track_state_change_event,
     async_track_time_interval,
 )
@@ -67,6 +68,8 @@ from .const import (
     CONF_ZONES,
     CONTROL_MODE_COORDINATE,
     CONTROL_MODE_OBSERVE,
+    DECISION_DEGRADED,
+    DECISION_REVOKE_HEAT,
     DEFAULT_CONDENSING_RETURN_C,
     DEFAULT_DEGREE_DAY_BASE_C,
     DEFAULT_DELTA_T_HEALTHY_MAX,
@@ -86,6 +89,8 @@ from .const import (
     FSM_DEGRADED,
     FSM_STATES,
     HVAC_ACTION_HEATING,
+    HVAC_MODE_OFF,
+    OVERRIDE_NEXT_SCHEDULE,
     QUALITY_UNKNOWN,
     REASON_CONTROL_PAUSED,
     REASON_DEGRADED,
@@ -96,6 +101,7 @@ from .const import (
     STATE_UNKNOWN,
     WEATHER_MODE_APPLY,
     WEATHER_MODE_SUGGEST,
+    ZONE_MODE_AUTO,
 )
 from .delta_t_diagnostics import DeltaTDiagnostics, DeltaTReport
 from .diagnostics_engine import BurnerStats
@@ -130,6 +136,17 @@ _LOGGER = logging.getLogger(__name__)
 #: Debounce for the event-driven path (design doc 2: 15-minute polling replaced
 #: by events plus a period consistency check).
 REFRESH_DEBOUNCE = 2.0
+
+#: Bounded retry policy when revoking our own heat request fails to reach the
+#: boiler (e.g. a transient bus error). We retry a few times rather than either
+#: giving up silently or hammering an unreachable device forever.
+REVOKE_RETRY_MAX = 3
+REVOKE_RETRY_INTERVAL = 30.0
+
+#: Safety floor and margin for scheduled wakeups so an event-loop timer never
+#: tight-loops or fires milliseconds before a state-machine deadline expires.
+WAKEUP_MIN_DELAY = 1.0
+WAKEUP_MARGIN = 0.5
 
 
 class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -205,6 +222,12 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.return_probe_entity: str | None = options.get(CONF_RETURN_TEMP_ENTITY)
         self.supply_probe_entity: str | None = options.get(CONF_SUPPLY_PROBE_ENTITY)
 
+        self._startup_grace = float(options.get("startup_grace", DEFAULT_STARTUP_GRACE))
+        self._audit_interval = float(options.get("periodic_audit", DEFAULT_PERIODIC_AUDIT))
+        outdoor_stale_seconds = (
+            float(options.get(CONF_OUTDOOR_STALE_MINUTES, DEFAULT_WEATHER_STALE_AFTER)) * 60.0
+        )
+
         # --- V0.5 gas / degree-day metering ------------------------------
         #
         # Strictly a read-only instrument. It observes the gas meter and the
@@ -212,12 +235,14 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # machine, or any write - so nothing here can influence the boiler.
         #
         # ``gas_meter_entity`` is stored as given even when the entity does not
-        # exist, but :attr:`energy_enabled` additionally requires it to resolve.
+        # exist, and :attr:`energy_enabled` depends only on configuration.
         # Keeping the raw value means a temporarily missing sensor does not erase
         # the user's configuration.
         self.gas_meter_entity: str | None = options.get(CONF_GAS_METER_ENTITY) or None
         self.energy_monitor = EnergyMonitor(
-            base_c=float(options.get(CONF_DEGREE_DAY_BASE_C, DEFAULT_DEGREE_DAY_BASE_C))
+            base_c=float(options.get(CONF_DEGREE_DAY_BASE_C, DEFAULT_DEGREE_DAY_BASE_C)),
+            meter_entity=self.gas_meter_entity,
+            max_gap_seconds=max(self._audit_interval * 2.0, outdoor_stale_seconds),
         )
 
         self.store = ClimatePilotStore(hass, self.system_id)
@@ -250,11 +275,14 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._zone_slot_keys: dict[str, tuple[Any, ...] | None] = {}
         self._started_at: datetime = dt_util.now()
         self._unsubscribers: list[CALLBACK_TYPE] = []
+        self._listeners_active = False
+        self._next_wakeup_unsub: CALLBACK_TYPE | None = None
+        self._zone_retry_deadlines: list[datetime] = []
         self._loaded = False
         self._supply_dirty = False
+        self._revoke_failures = 0
+        self._revoke_retry_at: datetime | None = None
         self._save_debouncer: Debouncer | None = None
-        self._startup_grace = float(options.get("startup_grace", DEFAULT_STARTUP_GRACE))
-        self._audit_interval = float(options.get("periodic_audit", DEFAULT_PERIODIC_AUDIT))
 
         super().__init__(
             hass,
@@ -264,6 +292,12 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             config_entry=entry,
             name=f"{DOMAIN}:{self.system_name}",
             update_interval=timedelta(seconds=self._audit_interval),
+            request_refresh_debouncer=Debouncer(
+                hass,
+                _LOGGER,
+                cooldown=REFRESH_DEBOUNCE,
+                immediate=True,
+            ),
         )
         # ``name`` belongs to DataUpdateCoordinator (it is the logger label), so
         # the human-facing system name is kept separately rather than shadowing
@@ -379,23 +413,36 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         synchronous work, and making it ``async`` invited a caller to forget the
         ``await`` - which silently left the integration deaf to every state
         change.
+
+        Listeners are split by responsibility so diagnostic sampling rate can
+        never disturb control timing:
+
+        * ``control_watched`` drives full arbitration, zone writes and heat-source
+          evaluation (debounced to coalesce KNX telegram bursts).
+        * ``diagnostic_watched`` (external pipe probes and dedicated burner-state
+          sensors) updates only burner/probe/ΔT diagnostics and never runs
+          arbitration, the heat-source FSM, or any device write.
         """
-        watched = {z.entity_id for z in self.zones.values()}
+        control_watched: set[str] = {z.entity_id for z in self.zones.values()}
+        for zone in self.zones.values():
+            if zone.hvac_action_entity:
+                control_watched.add(zone.hvac_action_entity)
         if self.boiler_entity:
-            watched.add(self.boiler_entity)
+            control_watched.add(self.boiler_entity)
         if self.outdoor_entity:
-            watched.add(self.outdoor_entity)
+            control_watched.add(self.outdoor_entity)
 
-        if watched:
-            self._unsubscribers.append(
-                async_track_state_change_event(self.hass, sorted(watched), self._handle_state_event)
-            )
-
-        self._unsubscribers.append(
-            async_track_time_interval(
-                self.hass, self._handle_audit, timedelta(seconds=self._audit_interval)
-            )
-        )
+        diagnostic_watched: set[str] = set()
+        for diag_entity in (
+            self.supply_probe_entity,
+            self.return_probe_entity,
+            self.burner_entity,
+        ):
+            if diag_entity:
+                diagnostic_watched.add(diag_entity)
+        # Avoid double-triggering if a diagnostic entity also lives in the
+        # control set (e.g. a shared entity id).
+        diagnostic_watched -= control_watched
 
         self._save_debouncer = Debouncer(
             self.hass,
@@ -405,28 +452,160 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             function=self._async_save_state,
         )
 
+        if control_watched:
+            self._unsubscribers.append(
+                async_track_state_change_event(
+                    self.hass, sorted(control_watched), self._handle_state_event
+                )
+            )
+
+        if diagnostic_watched:
+            self._unsubscribers.append(
+                async_track_state_change_event(
+                    self.hass, sorted(diagnostic_watched), self._handle_diagnostic_event
+                )
+            )
+
+        self._unsubscribers.append(
+            async_track_time_interval(
+                self.hass, self._handle_audit, timedelta(seconds=self._audit_interval)
+            )
+        )
+        self._listeners_active = True
+        self._schedule_next_wakeup(self._now())
+
     @callback
     def async_shutdown_listeners(self) -> None:
+        self._listeners_active = False
+        self._cancel_next_wakeup()
         while self._unsubscribers:
             self._unsubscribers.pop()()
+        self._debounced_refresh.async_cancel()
+        if self._save_debouncer is not None:
+            self._save_debouncer.async_cancel()
 
     # ------------------------------------------------------------------
     # Event plumbing
     # ------------------------------------------------------------------
     @callback
     def _handle_state_event(self, event: Event) -> None:
-        self.hass.async_create_task(self._async_debounced_refresh())
+        """Schedule a debounced control refresh via DataUpdateCoordinator."""
+        self.hass.async_create_task(self.async_request_refresh())
 
     async def _async_debounced_refresh(self) -> None:
         """Coalesce bursts of KNX telegrams into one evaluation cycle."""
-        if self._save_debouncer is None:
-            await self.async_request_refresh()
-            return
         await self.async_request_refresh()
+
+    @callback
+    def _handle_diagnostic_event(self, event: Event) -> None:
+        """Schedule a read-only burner/probe diagnostic sample without touching control."""
+        self.hass.async_create_task(self._async_refresh_diagnostic_probes())
+
+    async def _async_refresh_diagnostic_probes(self) -> None:
+        """Refresh burner and V0.3 probe diagnostics on a sensor update.
+
+        Strictly read-only and decoupled from the control loop: never runs
+        zone sync, arbitration, heat-source FSM evaluation, energy metering, or
+        any service call.
+        """
+        if not self._loaded:
+            return
+        now = self._now()
+        burner_snapshot = self._update_burner_diagnostics(now)
+        burning = bool(burner_snapshot.get("burning", False))
+        self._async_update_v03_diagnostics(now, burning=burning)
+        self.async_update_listeners()
+        self._async_schedule_save()
 
     @callback
     def _handle_audit(self, now: datetime) -> None:
         self.hass.async_create_task(self.async_request_refresh())
+
+    @callback
+    def _handle_scheduled_wakeup(self, _now: datetime) -> None:
+        """Fire when the earliest FSM / grace / retry / override deadline arrives."""
+        self._next_wakeup_unsub = None
+        self.hass.async_create_task(self.async_request_refresh())
+
+    @callback
+    def _cancel_next_wakeup(self) -> None:
+        if self._next_wakeup_unsub is not None:
+            self._next_wakeup_unsub()
+            self._next_wakeup_unsub = None
+
+    def _next_wakeup_delay(self, now: datetime) -> float | None:
+        """Return seconds until the earliest control deadline, or ``None``.
+
+        Only schedules a wakeup when a real time boundary (FSM wait, startup
+        grace, write retry, pending echo expiry, fixed override expiry, or a
+        schedule switch point) falls strictly earlier than the periodic audit
+        interval - otherwise the audit timer already covers it.
+        """
+        delays: list[float] = []
+
+        if (
+            self.heat_decision is not None
+            and self.heat_decision.wait_seconds is not None
+            and self.heat_decision.wait_seconds > 0.0
+        ):
+            delays.append(self.heat_decision.wait_seconds + WAKEUP_MARGIN)
+
+        if self.control_mode == CONTROL_MODE_COORDINATE and not self._grace_elapsed:
+            grace_left = self._startup_grace - (now - self._started_at).total_seconds()
+            if grace_left > 0.0:
+                delays.append(grace_left + WAKEUP_MARGIN)
+
+        if self._revoke_retry_at is not None:
+            retry_left = (self._revoke_retry_at - now).total_seconds()
+            delays.append(max(WAKEUP_MIN_DELAY, retry_left + WAKEUP_MARGIN))
+
+        for deadline in self._zone_retry_deadlines:
+            remaining = (deadline - now).total_seconds()
+            if remaining > 0.0:
+                delays.append(remaining + WAKEUP_MARGIN)
+
+        for zone_id, zone in self.zones.items():
+            if zone.pending_command is not None:
+                pending_left = (zone.pending_command.expires_at - now).total_seconds()
+                if pending_left > 0.0:
+                    delays.append(pending_left + WAKEUP_MARGIN)
+
+            override = zone.manual_override
+            if override is not None and override.until is not None:
+                override_left = (override.until - now).total_seconds()
+                if override_left > 0.0:
+                    delays.append(override_left + WAKEUP_MARGIN)
+
+            needs_schedule_tick = (
+                zone.mode == ZONE_MODE_AUTO and override is None
+            ) or (override is not None and override.policy == OVERRIDE_NEXT_SCHEDULE)
+            if needs_schedule_tick:
+                nxt = self.zone_schedule(zone_id).next_transition(now)
+                if nxt is not None:
+                    slot_left = (nxt - now).total_seconds()
+                    if slot_left > 0.0:
+                        delays.append(slot_left + WAKEUP_MARGIN)
+
+        if not delays:
+            return None
+
+        best = max(WAKEUP_MIN_DELAY, min(delays))
+        if best >= self._audit_interval:
+            return None
+        return best
+
+    @callback
+    def _schedule_next_wakeup(self, now: datetime) -> None:
+        """Arm (or clear) the single on-demand wakeup timer."""
+        self._cancel_next_wakeup()
+        if not self._listeners_active:
+            return
+        delay = self._next_wakeup_delay(now)
+        if delay is None:
+            return
+        self._next_wakeup_unsub = async_call_later(
+            self.hass, delay, self._handle_scheduled_wakeup
+        )
 
     # ------------------------------------------------------------------
     # Main cycle
@@ -450,6 +629,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             raise UpdateFailed(str(err)) from err
 
         self._async_schedule_save()
+        self._schedule_next_wakeup(now)
         return {
             "zones": self.zones,
             "heat_state": self.heat_state,
@@ -608,6 +788,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return 0.0
 
     async def _async_apply_zone_writes(self, now: datetime) -> None:
+        self._zone_retry_deadlines.clear()
         if not self.writes_enabled:
             return
         for zone_id, zone in self.zones.items():
@@ -616,6 +797,8 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 continue
             plan = self.zone_coordinator.plan_write(zone, decision, now, enabled=True)
             if not plan.should_write:
+                if plan.retry_at is not None:
+                    self._zone_retry_deadlines.append(plan.retry_at)
                 continue
 
             request_id = uuid.uuid4().hex
@@ -631,6 +814,8 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
             else:
                 retry_at = self.zone_coordinator.note_write_failed(zone, now)
+                if retry_at is not None:
+                    self._zone_retry_deadlines.append(retry_at)
                 _LOGGER.warning(
                     "Write to %s failed (%s); %s",
                     zone.entity_id,
@@ -677,23 +862,97 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         has_demand = self.active_zone_count > 0
         self.state_machine.note_demand_change(now, has_demand)
 
+        # During startup grace we must not advance the FSM into a brand-new
+        # heating request that will be suppressed by writes_enabled, or the FSM
+        # would record ``heat_requested=True`` without ever sending ``heat``.
+        # If we already hold a restored heat request, keep the real mode so a
+        # pause or zone fault can still safely revoke it.
+        eval_mode = self.control_mode
+        if (
+            eval_mode == CONTROL_MODE_COORDINATE
+            and not self._grace_elapsed
+            and not self.state_machine.heat_requested
+        ):
+            eval_mode = CONTROL_MODE_OBSERVE
+
         data = HeatSourceInput(
             now=now,
             active_zones=self.active_zone_count,
             unknown_zones=self.unknown_zone_count,
-            control_mode=self.control_mode,
+            control_mode=eval_mode,
             boiler_mode=boiler_mode,
             boiler_available=boiler_available,
             zones_faulted=self.unknown_zone_count > 0,
         )
-        supply = self.compensation.suggested if self.compensation else None
+        # Only feed a supply target into the FSM when the weather compensator
+        # explicitly authorises a write (``WEATHER_MODE_APPLY``, fresh outdoor
+        # reading, past hysteresis and minimum interval). ``suggest`` mode
+        # always sets ``should_apply=False`` and must never touch boiler water
+        # temperature.
+        supply = (
+            self.compensation.suggested
+            if self.compensation is not None and self.compensation.should_apply
+            else None
+        )
         decision = self.state_machine.evaluate(data, supply=supply)
         self.heat_decision = decision
 
-        if not self.heat_source_enabled or caps is None:
+        if caps is None:
             return
 
-        if decision.decision == "degraded":
+        # Channel A — safety revoke. Withdrawing our own heat request (e.g.
+        # off-season pause, faulted zones, or all actuators closed) must still
+        # reach the boiler even when ``control_mode == paused`` or startup grace
+        # has not elapsed, as long as device semantics were verified.
+        if (
+            decision.decision == DECISION_REVOKE_HEAT
+            and decision.target_mode == HVAC_MODE_OFF
+            and caps.semantics_verified
+        ):
+            if boiler_mode == HVAC_MODE_OFF:
+                self._revoke_failures = 0
+                self._revoke_retry_at = None
+                return
+            ok = await self.adapter.async_set_hvac_mode(caps.entity_id, HVAC_MODE_OFF)
+            if ok:
+                self._revoke_failures = 0
+                self._revoke_retry_at = None
+                _LOGGER.info(
+                    "Heat source %s -> %s (%s)",
+                    caps.entity_id,
+                    HVAC_MODE_OFF,
+                    ",".join(decision.reason_codes),
+                )
+            else:
+                self.state_machine.note_revoke_failed()
+                self._revoke_failures += 1
+                if self._revoke_failures <= REVOKE_RETRY_MAX:
+                    self._revoke_retry_at = now + timedelta(seconds=REVOKE_RETRY_INTERVAL)
+                    _LOGGER.warning(
+                        "Failed to revoke heat request on %s (%s); retrying at %s",
+                        caps.entity_id,
+                        ",".join(decision.reason_codes),
+                        self._revoke_retry_at,
+                    )
+                else:
+                    self._revoke_retry_at = None
+                    _LOGGER.warning(
+                        "Failed to revoke heat request on %s (%s); retry budget exhausted",
+                        caps.entity_id,
+                        ",".join(decision.reason_codes),
+                    )
+            return
+
+        if not self.state_machine.heat_requested:
+            self._revoke_failures = 0
+            self._revoke_retry_at = None
+
+        # Channel B — active heating / supply writes require full coordinate
+        # permission (coordinate mode, grace elapsed, semantics verified).
+        if not self.heat_source_enabled:
+            return
+
+        if decision.decision == DECISION_DEGRADED:
             return
 
         if decision.target_supply is not None and self._supply_is_new(decision.target_supply):
@@ -774,7 +1033,9 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self.energy_enabled:
             self.note_energy(now)
 
-    def _async_update_v03_diagnostics(self, now: datetime) -> None:
+    def _async_update_v03_diagnostics(
+        self, now: datetime, *, burning: bool | None = None
+    ) -> None:
         """Refresh the external pipe-probe diagnostics.
 
         Strictly observation-only, by design: the V0.3 delivery standard is that
@@ -786,7 +1047,8 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ``None`` is carried through rather than substituted: an absent reading
         means "no usable probe", which must never be rendered as a cold pipe.
         """
-        burning = bool((self.diagnostics_snapshot.get("burner") or {}).get("burning", False))
+        if burning is None:
+            burning = bool((self.diagnostics_snapshot.get("burner") or {}).get("burning", False))
 
         supply_reading = self._probe_reading(self.supply_probe_entity)
         return_reading = self._probe_reading(self.return_probe_entity)
@@ -962,8 +1224,9 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def comfort_for(self, zone_id: str) -> ComfortVerdict | None:
         return self.comfort.get(zone_id)
 
-    def _async_update_diagnostics(self, now: datetime) -> None:
-        """Feed the burner statistics.
+    def _update_burner_diagnostics(self, now: datetime) -> dict[str, Any]:
+        """Feed the burner statistics and return this cycle's fresh snapshot.
+
         A dedicated burner-state sensor (the Rinnai integration exposes one per
         circuit) is preferred over the boiler's own ``hvac_action``, because it
         lets heating burns be told apart from domestic-hot-water burns.
@@ -980,11 +1243,19 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # demand-less ignition would be attributed to a live demand.
         self.burner.note_demand(now, self.active_zone_count > 0)
         self.burner.note_state(source, now)
+        burner_snapshot = self.burner.snapshot(now)
+        # Publish the fresh burner block before V0.3 probes run so ignition /
+        # flame-off transitions are visible on the *same* cycle, never one cycle late.
+        self.diagnostics_snapshot["burner"] = burner_snapshot
+        return burner_snapshot
 
+    def _async_update_diagnostics(self, now: datetime) -> None:
+        """Feed burner, V0.2 comfort/combination, V0.3 probe and V0.5 energy diagnostics."""
+        burner_snapshot = self._update_burner_diagnostics(now)
         self._async_update_v02_diagnostics(now)
 
         self.diagnostics_snapshot = {
-            "burner": self.burner.snapshot(now),
+            "burner": burner_snapshot,
             "heat_state": self.heat_state,
             "heat_decision": self.heat_decision.decision if self.heat_decision else None,
             "active_zones": self.active_zone_count,
@@ -1153,8 +1424,22 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.boiler_entity = options.get(CONF_BOILER_ENTITY)
         self.outdoor_entity = options.get(CONF_OUTDOOR_TEMP_ENTITY)
         self.burner_entity = options.get(CONF_BURNER_STATE_ENTITY)
+        self.return_probe_entity = options.get(CONF_RETURN_TEMP_ENTITY)
+        self.supply_probe_entity = options.get(CONF_SUPPLY_PROBE_ENTITY)
+        self.gas_meter_entity = options.get(CONF_GAS_METER_ENTITY) or None
         self.control_mode = options.get(CONF_CONTROL_MODE, self.control_mode)
         self.weather.curve = WeatherCurve.from_dict(options.get(CONF_WEATHER_CURVE))
+
+        previous_energy = self.energy_monitor.snapshot_persist()
+        outdoor_stale_seconds = (
+            float(options.get(CONF_OUTDOOR_STALE_MINUTES, DEFAULT_WEATHER_STALE_AFTER)) * 60.0
+        )
+        self.energy_monitor = EnergyMonitor(
+            base_c=float(options.get(CONF_DEGREE_DAY_BASE_C, DEFAULT_DEGREE_DAY_BASE_C)),
+            meter_entity=self.gas_meter_entity,
+            max_gap_seconds=max(self._audit_interval * 2.0, outdoor_stale_seconds),
+        )
+        self.energy_monitor.restore(previous_energy)
 
         # The capabilities are re-read from the device, so the control loop has
         # to be rebuilt rather than mutated: HeatSourceStateMachine exposes
@@ -1199,10 +1484,14 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if caps is None:
             _LOGGER.warning("No heat source configured; supply request ignored")
             return
-        if not self.state_machine.can_write_supply:
+        if not self.heat_source_enabled or not self.state_machine.can_write_supply:
             _LOGGER.warning(
-                "Supply temperature write refused: device semantics are not "
-                "verified, or the system is not coordinating"
+                "Supply temperature write refused: control_mode=%s, grace_elapsed=%s, "
+                "semantics_verified=%s, heat_state=%s",
+                self.control_mode,
+                self._grace_elapsed,
+                caps.semantics_verified,
+                self.heat_state,
             )
             return
         target = temperature

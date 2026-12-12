@@ -490,3 +490,125 @@ async def test_burner_state_reaches_the_probe_assessment(hass):
     # The burner entity exists in the fixture; whatever its state, the cycle
     # must have consulted it rather than assuming "not burning".
     assert coordinator.diagnostics_snapshot.get("burner") is not None
+
+
+# ---------------------------------------------------------------------------
+# Sampling rate
+# ---------------------------------------------------------------------------
+
+
+def capture_subscriptions(coordinator) -> tuple[set[str], set[str]]:
+    """Run listener setup and return ``(control_watched, diagnostic_watched)``."""
+    control_watched: set[str] = set()
+    diagnostic_watched: set[str] = set()
+
+    def _capture(_hass, entity_ids, callback_fn):
+        if callback_fn == coordinator._handle_diagnostic_event:
+            diagnostic_watched.update(entity_ids)
+        else:
+            control_watched.update(entity_ids)
+        return MagicMock()
+
+    with (
+        patch(
+            "custom_components.climatepilot.coordinator.async_track_state_change_event",
+            _capture,
+        ),
+        patch(
+            "custom_components.climatepilot.coordinator.async_track_time_interval",
+            MagicMock(),
+        ),
+        patch(
+            "custom_components.climatepilot.coordinator.async_call_later",
+            MagicMock(return_value=MagicMock()),
+        ),
+    ):
+        coordinator.async_setup_listeners()
+    return control_watched, diagnostic_watched
+
+
+async def test_probes_and_burner_are_watched_on_diagnostic_path_only(hass):
+    """Probes and burner updates sample diagnostics without touching control.
+
+    Subscribing the probes on the diagnostic-only listener gives minute-scale
+    sampling for ΔT and condensing verdicts while ensuring sensor update rates
+    never perturb arbitration or the heat-source state machine.
+    """
+    from test_coordinator_smoke import BURNER
+
+    coordinator, _ = build_v03(hass)
+    control_watched, diagnostic_watched = capture_subscriptions(coordinator)
+
+    assert SUPPLY_PROBE in diagnostic_watched
+    assert RETURN_PROBE in diagnostic_watched
+    assert BURNER in diagnostic_watched
+    assert SUPPLY_PROBE not in control_watched
+    assert RETURN_PROBE not in control_watched
+    assert BURNER not in control_watched
+
+
+async def test_no_probe_entities_are_watched_when_none_are_configured(hass):
+    """An install without probes must not subscribe to anonymous ids."""
+    coordinator, _ = build_v03(hass, probes=False)
+    control_watched, diagnostic_watched = capture_subscriptions(coordinator)
+    watched = control_watched | diagnostic_watched
+
+    assert SUPPLY_PROBE not in watched
+    assert RETURN_PROBE not in watched
+    assert "" not in watched
+
+
+async def test_diagnostic_probe_event_does_not_trigger_control_loop(hass):
+    """A probe state change must refresh ΔT/burner only, never run control."""
+    from unittest.mock import AsyncMock
+
+    coordinator, _ = build_v03(hass)
+    set_probe(hass, SUPPLY_PROBE, 44.0)
+    set_probe(hass, RETURN_PROBE, 36.0)
+    await run_cycle(coordinator, T0)
+
+    # Update probe reading and trigger the diagnostic refresh path directly.
+    set_probe(hass, SUPPLY_PROBE, 48.0)
+    set_probe(hass, RETURN_PROBE, 38.0)
+    coordinator._now = lambda: T0 + timedelta(minutes=2)  # type: ignore[method-assign]
+    with (
+        patch.object(coordinator, "_async_update_data", AsyncMock()) as control_cycle,
+        patch.object(coordinator, "_async_evaluate_heat_source", AsyncMock()) as fsm_eval,
+        patch.object(coordinator, "_async_apply_zone_writes", AsyncMock()) as zone_writes,
+    ):
+        await coordinator._async_refresh_diagnostic_probes()
+
+    control_cycle.assert_not_awaited()
+    fsm_eval.assert_not_awaited()
+    zone_writes.assert_not_awaited()
+    assert coordinator.probes.supply.value == 48.0
+    assert coordinator.delta_t.delta_t == pytest.approx(10.0, abs=0.01)
+
+
+async def test_probe_diagnostics_see_same_cycle_burner_state(hass):
+    """Ignition and flame-off must reach the ΔT engine on the same cycle.
+
+    Regression: previously ``diagnostics_snapshot["burner"]`` was populated
+    *after* ``_async_update_v03_diagnostics``, so the delta-T engine observed
+    the burner state one cycle late (Standby on ignition, Burning on flame-off).
+    """
+    from test_coordinator_smoke import BURNER
+
+    coordinator, _ = build_v03(hass)
+    set_probe(hass, SUPPLY_PROBE, 45.0)
+    set_probe(hass, RETURN_PROBE, 38.0)
+
+    # Cycle 1: Standby -> recorded as not burning.
+    hass.states.async_set(BURNER, "Standby", {})
+    await run_cycle(coordinator, T0)
+    assert coordinator.delta_t_engine._entries[-1].burning is False
+
+    # Cycle 2: Ignition -> recorded as burning on this very cycle.
+    hass.states.async_set(BURNER, "Burning", {})
+    await run_cycle(coordinator, T0 + timedelta(minutes=2))
+    assert coordinator.delta_t_engine._entries[-1].burning is True
+
+    # Cycle 3: Flame off -> recorded as not burning on this very cycle.
+    hass.states.async_set(BURNER, "Standby", {})
+    await run_cycle(coordinator, T0 + timedelta(minutes=4))
+    assert coordinator.delta_t_engine._entries[-1].burning is False

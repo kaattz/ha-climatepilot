@@ -468,3 +468,41 @@ def test_the_domain_is_unchanged() -> None:
     """Guards against an accidental import shadowing in this test module."""
     assert DOMAIN == "climatepilot"
     assert CONF_OUTDOOR_TEMP_ENTITY == "outdoor_temperature_entity"
+
+
+@pytest.mark.asyncio
+async def test_changing_base_c_or_meter_on_reload_isolates_old_state(hass) -> None:
+    """Changing degree-day base or gas meter must not reuse mismatched store data."""
+    from unittest.mock import AsyncMock, patch
+
+    from custom_components.climatepilot.const import CONF_DEGREE_DAY_BASE_C
+
+    source = with_meter(hass, **{CONF_DEGREE_DAY_BASE_C: 15.5})
+    source.note_energy(T0)
+    hass.states.async_set(GAS, "1010.0")
+    source.note_energy(T0 + timedelta(hours=1))
+    saved = source._state_payload()
+
+    # 1) Change degree-day base temperature on the same meter.
+    rebased = with_meter(hass, **{CONF_DEGREE_DAY_BASE_C: 18.0})
+    with patch.object(rebased.store, "async_load", AsyncMock(return_value=saved)):
+        await rebased._async_restore_state()
+    snap_rebased = rebased.energy_snapshot()
+    assert snap_rebased["base_c"] == 18.0
+    assert snap_rebased["degree_days_today"] == 0.0
+    assert snap_rebased["gas_today"] == pytest.approx(10.0, abs=0.01)
+
+    # 2) Switch to a different meter whose cumulative total is much higher.
+    other_gas = "sensor.replacement_gas_meter"
+    hass.states.async_set(other_gas, "5000.0")
+    swapped = build(
+        hass, **{CONF_GAS_METER_ENTITY: other_gas, CONF_DEGREE_DAY_BASE_C: 15.5}
+    )
+    with patch.object(swapped.store, "async_load", AsyncMock(return_value=saved)):
+        await swapped._async_restore_state()
+    swapped.note_energy(T0 + timedelta(hours=1, minutes=15))
+    hass.states.async_set(other_gas, "5002.0")
+    swapped.note_energy(T0 + timedelta(hours=1, minutes=30))
+    snap_swapped = swapped.energy_snapshot()
+    assert snap_swapped["gas_today"] == pytest.approx(2.0, abs=0.01)
+    assert snap_swapped["degree_days_today"] > 0.0

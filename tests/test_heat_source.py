@@ -755,3 +755,52 @@ def test_restored_min_off_time_still_blocks_restart() -> None:
     )
     assert blocked.decision == DECISION_NONE
     assert REASON_MIN_OFF_TIME in blocked.reason_codes
+
+
+# ---------------------------------------------------------------------------
+# V0.5.2 regressions: observe supply guard, revoke retry, off-debounce wait
+# ---------------------------------------------------------------------------
+def test_can_write_supply_is_false_while_observing() -> None:
+    """Once the FSM is observing, supply writes must also be refused."""
+    fsm = machine(caps())
+    fsm.evaluate(data(T0, active=1, mode=CONTROL_MODE_OBSERVE), supply=45.0)
+    assert fsm.state == FSM_OBSERVE
+    assert fsm.can_write_supply is False
+
+
+def test_note_revoke_failed_restores_heat_request_for_retry() -> None:
+    """A failed revoke write must not silently clear our outstanding request."""
+    fsm = machine(caps())
+    now = run_to_heating(fsm)
+
+    first = fsm.evaluate(
+        data(now, mode=CONTROL_MODE_PAUSED, boiler_mode=HVAC_MODE_HEAT), supply=45.0
+    )
+    assert first.decision == DECISION_REVOKE_HEAT
+    assert fsm.heat_requested is False
+
+    fsm.note_revoke_failed()
+    assert fsm.heat_requested is True
+
+    retry = fsm.evaluate(
+        data(now + timedelta(seconds=30), mode=CONTROL_MODE_PAUSED, boiler_mode=HVAC_MODE_HEAT),
+        supply=45.0,
+    )
+    assert retry.decision == DECISION_REVOKE_HEAT
+    assert retry.target_mode == HVAC_MODE_OFF
+
+
+def test_demand_off_debounce_while_heating_reports_wait_seconds() -> None:
+    """Holding through off-debounce must tell the coordinator when to wake up."""
+    fsm = machine(caps())
+    heat_at = run_to_heating(fsm)
+
+    # Seed off-debounce while our heat request is still active.
+    fsm.evaluate(data(heat_at, active=0, boiler_mode=HVAC_MODE_HEAT), supply=45.0)
+    holding = fsm.evaluate(
+        data(heat_at + timedelta(seconds=10), active=0, boiler_mode=HVAC_MODE_HEAT),
+        supply=45.0,
+    )
+    assert holding.state == FSM_HEATING
+    assert holding.decision != DECISION_REVOKE_HEAT
+    assert holding.wait_seconds == pytest.approx(FAST.demand_off_debounce - 10)
