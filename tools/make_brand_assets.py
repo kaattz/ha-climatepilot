@@ -178,11 +178,33 @@ def draw_logo(width: int, height: int, *, dark: bool) -> Image.Image:
     return image
 
 
+def _matches_existing(path: Path, image: Image.Image) -> bool:
+    """Keep an equivalent PNG even when Pillow builds compress it differently."""
+    if not path.is_file():
+        return False
+    try:
+        with Image.open(path) as previous:
+            return (
+                previous.format == "PNG"
+                and previous.mode == image.mode
+                and previous.size == image.size
+                and previous.tobytes() == image.tobytes()
+            )
+    except OSError as err:
+        # Pillow reports unreadable or truncated image data without a system errno.
+        if err.errno is not None:
+            raise
+        print(f"replacing unreadable image {path.relative_to(ROOT)}: {err}")
+        return False
+
+
 def main() -> int:
     BRAND_DIR.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
 
     def save(image: Image.Image, path: Path) -> None:
+        if _matches_existing(path, image):
+            return
         image.save(path)
         written.append(path)
 

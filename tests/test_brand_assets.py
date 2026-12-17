@@ -19,6 +19,9 @@ silently regress:
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -185,25 +188,63 @@ def test_repo_preview_logo_exists_for_github():
         assert image.size[0] > image.size[1]
 
 
-def test_generator_is_reproducible():
-    """Running the generator twice must produce identical bytes.
+def _generate(root: Path) -> None:
+    """Run the real CLI without letting a test overwrite the checkout."""
+    script = root / "tools" / "make_brand_assets.py"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(ROOT / "tools" / script.name, script)
+    subprocess.run([sys.executable, str(script)], cwd=root, check=True)
 
-    Without this, a redraw could silently leave half the set stale - for
-    instance light icons regenerated but dark ones forgotten.
-    """
-    import subprocess
-    import sys
 
-    before = {name: (BRAND / name).read_bytes() for name in ALLOWED_IMAGES}
+def test_generator_is_reproducible(tmp_path):
+    """Independent builds must match byte for byte and reproduce every shipped pixel."""
+    first, second = tmp_path / "first", tmp_path / "second"
+    _generate(first)
+    _generate(second)
 
-    subprocess.run(
-        [sys.executable, str(ROOT / "tools" / "make_brand_assets.py")],
-        check=True,
-        capture_output=True,
-    )
+    for asset in [*(BRAND / name for name in ALLOWED_IMAGES), ROOT / "logo.png"]:
+        relative = asset.relative_to(ROOT)
+        identical = (first / relative).read_bytes() == (second / relative).read_bytes()
+        assert identical, f"Two clean builds differ for {relative}"
+        with Image.open(asset) as shipped, Image.open(first / relative) as generated:
+            assert shipped.format == generated.format == "PNG", relative
+            assert shipped.mode == generated.mode, relative
+            assert shipped.size == generated.size, relative
+            same_pixels = shipped.tobytes() == generated.tobytes()
+            assert same_pixels, f"Stale pixels in {relative}"
+
+
+def test_generator_preserves_other_png_compression_but_repairs_pixel_changes(tmp_path):
+    """An existing equivalent PNG should survive a rebuild on a different platform."""
+    output = tmp_path / BRAND.relative_to(ROOT)
+    output.mkdir(parents=True)
+    for name in ALLOWED_IMAGES:
+        shutil.copyfile(BRAND / name, output / name)
+    with Image.open(BRAND / "icon.png") as icon:
+        icon.save(output / "icon.png", compress_level=1)
+    before = {name: (output / name).read_bytes() for name in ALLOWED_IMAGES}
+    assert before["icon.png"] != (BRAND / "icon.png").read_bytes()
+    with Image.open(ROOT / "logo.png") as preview:
+        changed = preview.copy()
+        pixel = preview.getpixel((0, 0))
+        changed.putpixel((0, 0), (*pixel[:3], pixel[3] ^ 1))
+        changed.save(tmp_path / "logo.png")
+
+    _generate(tmp_path)
 
     for name, original in before.items():
-        assert (BRAND / name).read_bytes() == original, (
-            f"{name} changed when the generator was re-run; the checked-in asset "
-            "is not the one the generator produces"
-        )
+        unchanged = (output / name).read_bytes() == original
+        assert unchanged, f"Rewrote unchanged {name}"
+    with Image.open(ROOT / "logo.png") as expected, Image.open(tmp_path / "logo.png") as actual:
+        restored = actual.tobytes() == expected.tobytes()
+        assert restored, "A one-bit change in the alpha channel went unrepaired"
+
+
+def test_generator_rebuilds_truncated_png(tmp_path):
+    target = tmp_path / BRAND.relative_to(ROOT) / "icon.png"
+    target.parent.mkdir(parents=True)
+    target.write_bytes((BRAND / "icon.png").read_bytes()[:128])
+    _generate(tmp_path)
+    with Image.open(BRAND / "icon.png") as expected, Image.open(target) as actual:
+        restored = actual.tobytes() == expected.tobytes()
+        assert restored
