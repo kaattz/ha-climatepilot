@@ -6,6 +6,9 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+from homeassistant.config_entries import ConfigEntries, ConfigEntry
+from homeassistant.helpers import entity_registry as er
 from homeassistant.util.file import WriteError
 from test_integration_setup import BOILER, BURNER, LIVING, MASTER, OUTDOOR, options, setup_entry
 from test_panel_settings import Client
@@ -17,6 +20,54 @@ READ = "climatepilot/advisor/get"
 WATER = "sensor.dhw_firing"
 GAS = "sensor.meter"
 VALVE = "binary_sensor.valve"
+KNX_CLIMATE_ID = "11/4/4_12/3/4_12/3/4_None"
+KNX_SENSOR_ID = "11/4/4"
+CELSIUS = {"unit_of_measurement": "°C", "device_class": "temperature"}
+
+
+async def _knx_source(hass, thermostat=MASTER, *, mismatch=None):
+    """Register separate KNX objects without loading the KNX integration or a bus."""
+
+    async def entry():
+        item = ConfigEntry(
+            domain="knx",
+            title="KNX",
+            data={},
+            options={},
+            source="user",
+            unique_id=None,
+            version=1,
+            minor_version=1,
+            discovery_keys={},
+            subentries_data={},
+        )
+
+        with patch.object(ConfigEntries, "async_setup", return_value=True):
+            await hass.config_entries.async_add(item)
+        return item
+
+    config = await entry()
+    registry = er.async_get(hass)
+    climate = registry.async_get_or_create(
+        "climate",
+        "generic_thermostat" if mismatch == "platform" else "knx",
+        KNX_SENSOR_ID if mismatch == "format" else KNX_CLIMATE_ID,
+        config_entry=config,
+        suggested_object_id=thermostat.split(".")[1],
+    )
+    assert climate.entity_id == thermostat
+    device_class = "humidity" if mismatch == "class" else "temperature"
+    sensor = registry.async_get_or_create(
+        "sensor",
+        "knx",
+        "12/3/4" if mismatch == "address" else KNX_SENSOR_ID,
+        config_entry=await entry() if mismatch == "entry" else config,
+        suggested_object_id="independent_probe",
+        original_device_class=device_class,
+        disabled_by=er.RegistryEntryDisabler.USER if mismatch == "disabled" else None,
+    )
+    hass.states.async_set(sensor.entity_id, "17.5", {**CELSIUS, "device_class": device_class})
+    return sensor.entity_id
 
 
 async def _system(hass):
@@ -196,6 +247,219 @@ async def test_actual_readback_units_missing_data_and_config_identity(hass):
         co._now() + timedelta(days=1), set(co.zones), lambda _: True, can_advise=False
     )
     assert "过期" in expired["rooms"]["living_room"]["advice"]
+    last = expired["rooms"]["living_room"]["last_reading"]
+    assert last["current"] == 19 and last["target"] is None
+    assert "last_reading" not in expired["rooms"]["master_bedroom"]
+
+
+@pytest.mark.parametrize(
+    "mismatch", ["platform", "format", "address", "entry", "class", "disabled"]
+)
+async def test_knx_unmatched_sensor_preserves_thermostat_reading_and_deadline(hass, mismatch):
+    sensor = await _knx_source(hass, mismatch=mismatch)
+    co = await _system(hass)
+    now = co._now()
+    room = co.advisor.frame(now)["rooms"]["master_bedroom"]
+    assert room.get("current_source") != sensor
+    assert room["current"] == 20.5
+    expired = co.advisor.frame(now + timedelta(hours=1))["rooms"]["master_bedroom"]
+    assert expired["current"] is expired["target"] is expired["on"] is expired["request"] is None
+
+
+async def test_knx_same_value_reports_refresh_only_the_independent_temperature(hass):
+    sensor = await _knx_source(hass)
+    co = await _system(hass)
+    start = (co._now() + timedelta(days=1)).replace(hour=12, microsecond=0)
+    runtime = co.advisor
+
+    def read(at):
+        return runtime.report(at, set(co.zones), lambda _: True, can_advise=False)["rooms"][
+            "master_bedroom"
+        ]
+
+    with (
+        patch.object(co, "_now", return_value=start),
+        patch.object(co, "_async_run_cycle", wraps=co._async_run_cycle) as cycle,
+    ):
+        hass.states.async_set(sensor, "17.5", CELSIUS, timestamp=start.timestamp())
+        await hass.async_block_till_done()
+        cycle.assert_not_called()
+
+    expires = start + timedelta(minutes=30)
+    frame = runtime.frame(start)["rooms"]["master_bedroom"]
+    assert frame["current_source"] == sensor and frame["current_until"] == expires
+    assert frame["until"] is frame["request_until"] is None
+    fresh = read(expires - timedelta(seconds=1))
+    assert fresh["on"] is fresh["request"] is True
+    assert fresh["target"] == 19 and fresh["current"] == 17.5
+    assert fresh["status"] == "cold" and fresh["current_source"] == sensor
+    with patch.object(co, "_now", return_value=expires - timedelta(minutes=1)):
+        runtime.recheck()
+    stale = read(expires)
+    assert stale["on"] is stale["request"] is True and stale["target"] == 19
+    assert stale["current"] is None and stale["status"] == "unknown"
+    last = stale["last_reading"]
+    assert last["current"] == 17.5 and last.get("target") is None
+    assert datetime.fromisoformat(last["reported_at"]) == start
+    later = expires + timedelta(seconds=5)
+    with patch.object(co, "_now", return_value=later):
+        hass.states.async_set(sensor, "17.5", CELSIUS, timestamp=later.timestamp())
+        await hass.async_block_till_done()
+    resumed = read(later)
+    assert resumed["current"] == 17.5 and resumed["status"] == "cold"
+    assert "last_reading" not in resumed
+
+
+async def test_knx_external_request_expires_independently_and_does_not_block_comfort(hass):
+    sensor = await _knx_source(hass, LIVING)
+    co = await _system(hass)
+    at = (co._now() + timedelta(days=1)).replace(hour=12, microsecond=0)
+    with patch.object(co, "_now", return_value=at):
+        hass.states.async_set(
+            sensor, "62.6", {**CELSIUS, "unit_of_measurement": "°F"}, timestamp=at.timestamp()
+        )
+        await hass.async_block_till_done()
+        room = (await Client(hass).call(READ))["result"]["rooms"]["living_room"]
+        assert room["current"] == 17 and room["target"] == 19
+        assert room["status"] == "cold" and room["request"] is None
+        assert co.advisor.frame(at)["rooms"]["living_room"]["request_until"] < at
+
+
+async def test_knx_independent_sources_do_not_replace_missing_fields(hass):
+    sensor = await _knx_source(hass)
+    co = await _system(hass)
+    co._started_at -= timedelta(hours=1)
+    co.zones["master_bedroom"].mode = "manual"  # Avoid the daily 06:00 transition window.
+    client = Client(hass)
+
+    async def room():
+        await hass.async_block_till_done()
+        return (await client.call(READ))["result"]["rooms"]["master_bedroom"]
+
+    for value, unit in [("unavailable", "°C"), ("invalid", "°C"), ("17.5", "?")]:
+        hass.states.async_set(sensor, value, {**CELSIUS, "unit_of_measurement": unit})
+        missing = await room()
+        assert missing["current"] is None and missing["status"] == "unknown"
+        assert missing["on"] is missing["request"] is True and missing["target"] == 19
+    with patch.object(co.zones["master_bedroom"], "pending_command", MagicMock()):
+        hass.states.async_set(sensor, "17.5", CELSIUS)
+        pending = await room()
+        assert pending["status"] == "pending" and pending["target"] is None
+        assert pending["current"] == 17.5 and pending["request"] is True
+    hass.states.async_set(MASTER, "heat", {"temperature": 19})
+    unknown = await room()
+    assert unknown["request"] is None and unknown["status"] == "cold"
+    hass.states.async_set(MASTER, "heat", {"hvac_action": "idle"})
+    unset = await room()
+    assert unset["target"] is None and unset["current"] == 17.5
+    assert unset["request"] is False and unset["status"] == "pending"
+    hass.states.async_set(MASTER, "unavailable")
+    offline = await room()
+    assert offline["current"] == 17.5 and offline["on"] is offline["request"] is None
+    assert offline["target"] is None and offline["status"] == "unknown"
+    hass.states.async_set(MASTER, "off", {"temperature": 19, "hvac_action": "heating"})
+    off = await room()
+    assert off["on"] is off["request"] is False and off["status"] == "off"
+
+
+async def test_knx_sensor_rebinding_replaces_listener_and_excludes_mixed_history(hass):
+    sensor = await _knx_source(hass)
+    co = await _system(hass)
+    replacement = "sensor.reassigned_probe"
+    er.async_get(hass).async_update_entity(sensor, new_entity_id=replacement)
+    hass.states.async_set(replacement, "21.25", CELSIUS)
+    co.advisor.recheck()
+    hass.states.async_set(replacement, "21.5", CELSIUS)
+    hass.states.async_set(sensor, "29", CELSIUS)
+    await hass.async_block_till_done()
+    view = (await Client(hass).call(READ))["result"]
+    room = view["rooms"]["master_bedroom"]
+    assert room["current_source"] == replacement and room["current"] == 21.5
+    assert "master_bedroom" not in view["days"][0]["rooms"]
+
+
+async def test_knx_sensor_revocation_hides_live_expired_and_historical_values(hass):
+    sensor = await _knx_source(hass)
+    co = await _system(hass)
+    user = Client(hass, admin=False)
+    allowed = (await user.call(READ))["result"]
+    room = allowed["rooms"]["master_bedroom"]
+    assert room["current_source"] == sensor and room["current"] == 17.5
+    assert "master_bedroom" in allowed["days"][0]["rooms"]
+    user.connection.user.permissions = SimpleNamespace(
+        check_entity=lambda entity, _: entity != sensor
+    )
+    for at in (co._now(), co._now() + timedelta(hours=1)):
+        with patch.object(co, "_now", return_value=at):
+            restricted = (await user.call(READ))["result"]
+        details = restricted["rooms"].get("master_bedroom", {})
+        assert (
+            not {"current", "current_source", "last_reading", "status", "advice"} & details.keys()
+        )
+        assert all("master_bedroom" not in day["rooms"] for day in restricted["days"])
+        assert sensor not in json.dumps(restricted)
+
+
+async def test_expired_readings_are_display_only_until_same_value_report(hass):
+    co = await _system(hass)
+    runtime = co.advisor
+    start = (co._now() + timedelta(days=1)).replace(hour=12, microsecond=0)
+    attrs = {"temperature": 68, "current_temperature": 65.3, "temperature_unit": "°F"}
+    hass.states.async_set(LIVING, "heat", attrs, timestamp=start.timestamp())
+    hass.states.async_set(VALVE, "on", timestamp=start.timestamp())
+    await hass.async_block_till_done()
+
+    def read(at, denied=None):
+        return runtime.report(at, set(co.zones), lambda src: src != denied, can_advise=False)
+
+    expires = start + timedelta(minutes=30)
+    fresh = read(expires - timedelta(seconds=1))["rooms"]["living_room"]
+    assert fresh["target"] == 20 and fresh["current"] == 18.5 and fresh["request"] is True
+    assert "last_reading" not in fresh
+    expired = read(expires)
+    room = expired["rooms"]["living_room"]
+    assert room["status"] == "unknown"
+    assert room["target"] is room["current"] is room["request"] is room["on"] is None
+    last = room["last_reading"]
+    assert datetime.fromisoformat(last["reported_at"]) == start
+    assert last["target"] == 20 and last["current"] == 18.5
+    assert expired["items"][0]["code"] == "readback"
+    for entity in (LIVING, VALVE):
+        assert "living_room" not in read(expires, entity)["rooms"]
+
+    later = expires + timedelta(minutes=5)
+    with patch.object(co, "_now", return_value=later):
+        runtime.recheck()
+        runtime.recheck()
+    checked = read(later)
+    assert checked["rooms"]["living_room"] == room
+    assert (
+        checked["days"][0]["rooms"]["living_room"]["seconds"]
+        == (expired["days"][0]["rooms"]["living_room"]["seconds"])
+    )
+    assert "last_reading" not in runtime.frame(later)["rooms"]["living_room"]
+    hass.states.async_set(LIVING, "heat", attrs, timestamp=later.timestamp())
+    await hass.async_block_till_done()
+    resumed = read(later)["rooms"]["living_room"]
+    assert resumed["target"] == 20 and resumed["current"] == 18.5
+    assert "last_reading" not in resumed and resumed["request"] is None
+
+
+async def test_expired_readings_skip_pending_targets_and_unavailable_sources(hass):
+    co = await _system(hass)
+    attrs = {"temperature": 21, "current_temperature": 18}
+    hass.states.async_set(LIVING, "off", attrs)
+    hass.states.async_set(MASTER, "unavailable", attrs)
+    await hass.async_block_till_done()
+    at = co._now() + timedelta(hours=1)
+    with patch.object(co, "_now", return_value=at):
+        client = Client(hass)
+        rooms = (await client.call(READ))["result"]["rooms"]
+        assert rooms["living_room"]["last_reading"]["target"] == 21
+        assert "last_reading" not in rooms["master_bedroom"]
+        with patch.object(co.zones["living_room"], "pending_command", MagicMock()):
+            last = (await client.call(READ))["result"]["rooms"]["living_room"]["last_reading"]
+            assert last["target"] is None and last["current"] == 18
 
 
 async def test_websocket_rechecks_user_filters_before_sending_and_leaves_switch_live(hass):

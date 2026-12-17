@@ -13,6 +13,7 @@ const css = `
     --outline: color-mix(in srgb, var(--ink) 24%, var(--surface));
     --amber: #D96B16; --hot: #C2590E; --warm: #FFF3E8; --edge: #F8DCBF;
     --jade: #1D8F60; --ok: #177850; --mint: #EAF7F1;
+    --return-water: #1864B7; --cold: #036D85; --overheat: #B6354C;
     /* HA can mount this element in an auto-height custom panel. */
     display: block; height: 100vh; height: 100dvh; max-height: 100%; overflow: auto; color-scheme: light;
     background: var(--canvas); color: var(--ink); font: 13px/1.4 system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
@@ -24,6 +25,7 @@ const css = `
     --base-ink: #EEF2F7; --base-muted: #BBC5D2; --base-time: #A7B3C2;
     --amber: #F69B52; --hot: #FFB677; --warm: #482F20; --edge: #865334;
     --jade: #4AC28F; --ok: #78DCAE; --mint: #163E31;
+    --return-water: #82C5FF; --cold: #64E3F3; --overheat: #FF91A0;
   }
   * { box-sizing: border-box; min-width: 0 }
   h1,h2,h3,p { margin: 0; overflow-wrap: anywhere }
@@ -36,9 +38,9 @@ const css = `
   button:focus-visible,summary:focus-visible,.timeline:focus-visible { outline: 2px solid var(--icon); outline-offset: 2px }
   svg { display: block; width: 16px; height: 16px; flex: none }
   header { position: sticky; top: 0; z-index: 1; background: var(--surface); border-bottom: 1px solid var(--line) }
-  .bar,main { width: min(100%, 1216px); margin-inline: auto; padding-inline: 16px }
+  header,main { width: calc(100% - 32px); max-width: 1184px; margin-inline: auto }
   .bar,.row,.headline,.zone,.stats,.event { display: flex; align-items: center; gap: 9px }
-  .bar { height: 46px }
+  .bar { height: 46px; padding-inline: 14px }
   #menu { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 50%; color: var(--icon); margin-left: -10px }
   .bar > svg { color: var(--amber); width: 20px; height: 20px }
   .power,.power-unknown { margin-left: auto; flex: none; font-size: 12px; color: var(--muted) }
@@ -103,6 +105,11 @@ const css = `
   .supply b,.probes b { white-space: nowrap }
   .tile.active { border-color: var(--edge); background: linear-gradient(135deg, color-mix(in srgb, var(--warm) 45%, var(--surface)), var(--surface)) }
   .tile.active b,.stats .minutes.hot { color: var(--hot) }
+  .comfort-cold { color: var(--cold) }
+  .comfort-ok { color: var(--ok) }
+  .comfort-hot { color: var(--overheat) }
+  .tile:is(.comfort-cold,.comfort-ok,.comfort-hot) .icon {
+    color: inherit; background: color-mix(in srgb, currentColor 12%, var(--surface)) }
   .stats { width: 100%; margin: 6px 0; background: var(--strip); border: 1px solid var(--line); border-radius: 12px;
     min-height: 26px; padding: 4px; font-size: 12px; color: var(--muted); justify-content: center; flex-wrap: wrap; gap: 3px 8px }
   .stats span + span::before { content: "·"; margin-right: 8px; color: var(--time) }
@@ -162,7 +169,8 @@ const css = `
   }
   @container pilot (max-width: 870px) {
     .top,.metrics { grid-template-columns: minmax(0,1fr) }
-    .bar,main { padding-inline: 10px }
+    header,main { width: calc(100% - 20px) }
+    .bar { padding-inline: 10px }
     .zone { min-height: 32px }
     .timeline { max-height: 65px }
     .overview .tile { padding: 8px; gap: 8px }
@@ -234,8 +242,8 @@ function entity(states, id, keepUnknownAttrs = false) {
     link: item ? `data-entity="${esc(id)}"` : "disabled",
   };
 }
-function tile(item, name, symbol, value, tone = "") {
-  return `<button class="tile ${tone === "active" ? "active" : ""}" ${item.link}>
+function tile(item, name, symbol, value, tone = "", accent = "") {
+  return `<button class="tile ${tone === "active" ? "active" : accent}" ${item.link}>
     ${icon(symbol, tone === "good" ? "good" : "")}
     <span><small>${name}</small><b class="${tone === "description" ? "description" : ""}">${esc(value)}</b></span></button>`;
 }
@@ -285,7 +293,7 @@ function roomPower({zone_id, hvac_mode}, title) {
 function room(hass, id, key, controls, reading) {
   const get = suffix => entity(hass.states, `sensor.cp_${key}_${suffix}`);
   const target = entity(hass.states, id, true);
-  const current = get("zone_temperature");
+  const current = reading.current_source ? entity(hass.states, reading.current_source) : get("zone_temperature");
   const source = get("setpoint_source");
   const verdict = reading.legacy_comfort && entity(hass.states, `sensor.cp_${key}_comfort_verdict`, true);
   const title = reading.name || key;
@@ -297,38 +305,56 @@ function room(hass, id, key, controls, reading) {
   const comfortable = !waiting && reading.status === "ok";
   const comfort = off ? "已关闭" : waiting ? "待确认" : reading.label;
   const badge = off || waiting ? comfort : reading.request === false && comfortable ? "已达标" : request;
-  const rowStatus = badge === request ? comfort : request;
+  const accent = !off && !waiting && ["cold","ok","hot"].includes(reading.status)
+    ? "comfort-" + reading.status : "";
+  const marked = accent ? `<span class="${accent}">${esc(comfort)}</span>` : esc(comfort);
+  const rowStatus = badge === request ? marked : esc(request);
   const tone = badge === "请求供暖" ? "heat" : badge === "已达标" ? "ok" : "";
   const demand = reading.request && reading.request_seconds > 0 && !off ?
     request + " " + elapsed(reading.request_seconds) : request;
-  const summary = [demand, !off && comfort, "温控器设定 " + temp(reading.target),
-    "室温 " + temp(reading.current)].filter(Boolean).join(" · ");
+  // Past values are for display only. Request and comfort always use the live reading.
+  const reported = Date.parse(reading.last_reading?.reported_at);
+  const last = Number.isFinite(reported) ? reading.last_reading : null;
+  const stamp = last ? (reading.current_source ? "室温上报 " : "上次上报 ") + new Intl.DateTimeFormat("zh-CN", {
+    timeZone:hass.config?.time_zone, year:"numeric", month:"2-digit", day:"2-digit",
+    hour:"2-digit", minute:"2-digit", hourCycle:"h23",
+  }).format(reported) + " · 已过期" : "";
+  const setLabel = reading.target == null && last?.target != null ? "上次设定" : "温控器设定";
+  const tempLabel = reading.current == null && last?.current != null ? "上次室温" : "房间温度";
+  const setTemp = temp(reading.target ?? last?.target);
+  const roomTemp = temp(reading.current ?? last?.current);
+  const values = setLabel + " " + setTemp + " · " + (last ? tempLabel : "室温") + " " + roomTemp;
+  const detail = [esc(demand), !off && marked, esc(values)].filter(Boolean).join(" · ");
+  const summary = stamp ? detail + " · " + esc(stamp) : detail;
+  const tooltip = [demand, !off && comfort, values, stamp].filter(Boolean).join(" · ");
+  const row = off ? "暂停调节" : esc(last ? values : "设定 " + setTemp) + " · " + rowStatus;
   const minutes = verdict?.attrs?.overheated_minutes;
   const duty = num(verdict?.attrs?.demand_duty_pct);
   return {
-    fact: `<p class="empty">${esc(title)} · ${esc(summary)}</p>`,
+    fact: `<p class="empty">${esc(title)} · ${summary}</p>`,
     dutyRow: !verdict ? "" : `<button ${verdict.link}><span>${esc(title)}</span><b>${duty === null ? "暂无样本" :
       format(duty, "%", 1) + " · " + format(verdict.attrs.demanding_minutes, " 分钟")}</b></button>`,
-    row: `<button class="zone" ${target.link} title="${esc(summary)}">
-      <strong>${esc(short)}</strong><small>${off ? "暂停调节" : "设定 " + temp(reading.target) + " · " + esc(rowStatus)}</small>
+    row: `<button class="zone" ${target.link} title="${esc(tooltip)}">
+      <strong>${esc(short)}</strong><small>${row}${stamp ? "<br>" + esc(stamp) : ""}</small>
       <span class="badge ${tone}">${esc(badge)}</span></button>`,
     card: `<section class="card room">
       <div class="row">${icon(roomSymbol(title))}<h2>${esc(title)}</h2>${controls ? roomPower(target.attrs, title) : ""}</div>
       <details data-detail="room-${esc(key)}">
         <summary class="stats">
+          ${stamp ? `<span>${esc(stamp)}</span>` : ""}
           ${verdict ? `<span>24h 计算目标达标率<b>${format(verdict.attrs.compliance_pct, "%", 1)}</b></span>
           <span>超温<b class="minutes ${num(minutes) > 0 ? "hot" : ""}">${format(minutes, " 分钟")}</b></span>` :
-            "查看房间详情"}
+            stamp ? "" : "查看房间详情"}
         </summary>
         ${verdict ? '<p class="empty">近 24 小时，按控制计算目标</p>' : ""}
-        <p>${esc(summary)}</p>
+        <p>${detail}</p>
         <p>${esc(reading.advice)}</p>
       </details>
       <div class="tiles">
-        ${tile({link:"disabled"}, "温控器设定", "thermometer", temp(reading.target))}
-        ${tile(current, "房间温度", "thermometer", temp(reading.current))}
+        ${tile({link:"disabled"}, setLabel, "thermometer", setTemp)}
+        ${tile(current, tempLabel, "thermometer", roomTemp)}
         ${tile({link:"disabled"}, "舒适判定", comfortable ? "check" : "thermometer", comfort,
-          comfortable ? "good" : "description")}
+          comfortable ? "good" : "description", accent)}
         ${tile(source, "计划目标", "calendar", temp(reading.plan))}
       </div></section>`,
   };
@@ -487,8 +513,8 @@ function probeRow(states) {
   const delta = entity(states, "sensor.cp_delta_t");
   const value = side => temp(pair.state === "unavailable" ? null : probeValue(side), 1);
   return `<div class="probes">
-    ${attrs.supply?.entity_id ? `<button data-entity="${PROBES}">供水实测 <b>${value(attrs.supply)}</b></button>` : ""}
-    ${attrs.return?.entity_id ? `<button data-entity="${PROBES}">回水实测 <b>${value(attrs.return)}</b></button>` : ""}
+    ${attrs.supply?.entity_id ? `<button data-entity="${PROBES}">供水实测 <b class="supply-temp">${value(attrs.supply)}</b></button>` : ""}
+    ${attrs.return?.entity_id ? `<button data-entity="${PROBES}">回水实测 <b class="return-temp">${value(attrs.return)}</b></button>` : ""}
     ${attrs.supply?.entity_id && attrs.return?.entity_id ? `<button ${delta.link}>温差 ΔT <b>${temp(delta.state, 1)}</b></button>` : ""}
   </div>`;
 }
@@ -611,6 +637,8 @@ const chartCSS = `
   .probes { margin-top: 8px; justify-content: space-evenly; border-radius: 10px; background: var(--strip); padding: 3px; gap: 2px 10px }
   .probes button { padding: 3px 0; color: var(--muted); font-size: 12px }
   .probes b,.legend b { color: var(--ink) }
+  .probes .supply-temp { color: var(--amber) }
+  .probes .return-temp { color: var(--return-water) }
   .overview .probes b { font-size: 13px }
   .curves .row { justify-content: space-between; flex-wrap: wrap }
   .tabs { padding: 2px; background: var(--soft); border-radius: 12px }
@@ -619,11 +647,11 @@ const chartCSS = `
   .legend { gap: 4px 16px; margin-top: 6px }
   .legend,.chart p { font-size: 12px; color: var(--muted) }
   .legend i { display: inline-block; width: 18px; border-top: 3px solid var(--amber); vertical-align: middle; margin-right: 6px }
-  .legend .back { border-color: var(--jade) }
-  .legend .burn { border-top: 9px solid var(--line) }
+  .legend .back { border-color: var(--secondary-line, var(--jade)) }
+  .curves { --secondary-line: var(--return-water); --burn-fill: rgb(239 68 68 / 18%); padding-block: 8px }
+  .legend .burn { border-top: 9px solid var(--burn-fill) }
   .chart svg { display: block; width: 100%; height: auto; color: var(--muted); font: 11px system-ui,sans-serif }
   .chart .empty { padding-top: 10px }
-  .curves { padding-block: 8px }
   @container pilot (min-width: 871px) {
     .chart-body { display: grid; grid-template-columns: auto 1fr auto; gap: 0 18px; align-items: center }
     .curves .row,.chart { display: contents }
@@ -687,7 +715,7 @@ function plot(width, start, end, lines, burns, tick, marker, preview = false) {
   const y = v => 10 + height * (high - v) / (high - low);
   const parts = [`<svg viewBox="0 0 ${w} ${height + 34}" aria-hidden="true" fill="currentColor">`];
   for (const [a,b] of burns) {
-    parts.push(`<rect x="${x(a)}" y="10" width="${Math.max(1,x(b)-x(a))}" height="${height}" fill="var(--line)"/>`);
+    parts.push(`<rect x="${x(a)}" y="10" width="${Math.max(1,x(b)-x(a))}" height="${height}" fill="var(--burn-fill)"/>`);
   }
   if (measured) {
     for (let i = 0; i <= 4; i++) {
@@ -709,7 +737,7 @@ function plot(width, start, end, lines, burns, tick, marker, preview = false) {
       path += drawing ? `L${point}` : `M${point}l0 0`;
       drawing = true;
     }
-    parts.push(`<path d="${path}" fill="none" stroke="${i ? "var(--jade)" : "var(--amber)"}"
+    parts.push(`<path d="${path}" fill="none" stroke="${i ? "var(--secondary-line, var(--jade))" : "var(--amber)"}"
        stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>`);
   });
   if (marker && marker[0] >= start && marker[0] <= end && marker[1] >= low && marker[1] <= high) {
@@ -960,6 +988,8 @@ const settingsCSS = `
     .actions small { flex: 0 0 100% }
   }
   @container pilot (max-width:350px) {
+    .bar { gap: 4px }
+    .bar h1 { flex: none }
     #settings svg { display: none }
     .settings nav button { font-size: 12px }
   }

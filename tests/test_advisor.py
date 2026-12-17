@@ -206,6 +206,63 @@ def test_per_room_status_includes_off_transition_and_unknown_request():
     assert rooms["2"]["sustained"] and "请求" in rooms["2"]["advice"]
 
 
+def test_independent_temperature_expires_without_losing_the_thermostat_or_request():
+    s = summary()
+    f = frame(1)
+    r = f["rooms"]["0"]
+    r.update(current_source="sensor.room", current_until=T + 30 * M)
+    s.observe(T, f)
+    expired = adv.report(s, T + 30 * M)["rooms"]["0"]
+    assert expired["current"] is None and expired["target"] == 21 and expired["request"]
+    assert "室温" in expired["advice"] and "过期" in expired["advice"]
+    r.update(current_until=T + 65 * M, pending=True)
+    s.observe(T + 35 * M, f)
+    waiting = adv.report(s, T + 36 * M)["rooms"]["0"]
+    assert waiting["status"] == "pending" and waiting["target"] is None
+    assert waiting["current"] == 19 and waiting["request_seconds"] == 36 * 60
+    r["on"] = False
+    s.observe(T + 37 * M, f)
+    off = adv.report(s, T + 38 * M)["rooms"]["0"]
+    assert off["status"] == "off" and off["request"] is False
+    r.update(on=None, target=None, request=None)
+    s.observe(T + 39 * M, f)
+    offline = adv.report(s, T + 40 * M)["rooms"]["0"]
+    assert offline["current"] == 19 and offline["status"] == "unknown"
+    assert offline["on"] is offline["target"] is offline["request"] is None
+
+
+def test_temperature_source_authorization_survives_archive_and_mixed_day():
+    s = summary()
+    f = frame()
+    s.observe(T, f)
+    f["rooms"]["0"].update(current_source="sensor.old", current_until=T + 3 * D)
+    s.observe(T + D, f)
+    s.observe(T + 2 * D, f)
+    f["rooms"]["0"].update(current_source="sensor.new", current_until=T + 4 * D)
+    s.observe(T + 2 * D + H, f)
+    assert s.runs["0"].cold == (T + 2 * D + H).timestamp()
+    s.observe(T + 3 * D, f)
+    archive = json.loads(json.dumps(s.dump()))
+    assert "current_source" not in archive["days"]["2026-01-01"]["rooms"]["0"]
+    s.restore(archive)
+    assert not s.warnings
+    s.observe(T + 3 * D, f)
+    at = T + 3 * D + H
+    allowed = adv.report(s, at, can_read=lambda src: src != "sensor.old")
+    assert allowed["rooms"]["0"]["current_source"] == "sensor.new"
+    assert "current_source" not in allowed["rooms"]["1"]
+    today, mixed, previous, legacy = allowed["days"][:4]
+    assert "0" in today["rooms"] and "0" in legacy["rooms"]
+    assert "0" not in mixed["rooms"] and "0" not in previous["rooms"]
+    assert "1" in mixed["rooms"] and "sensor.old" not in json.dumps(allowed)
+    full = adv.report(s, at)
+    assert "0" not in full["days"][1]["rooms"] and "0" in full["days"][2]["rooms"]
+    denied = adv.report(s, at, can_read=lambda src: src != "sensor.new")
+    assert "0" not in denied["rooms"] and "month" not in denied["short"]
+    assert all("0" not in row["rooms"] for row in denied["days"])
+    assert "sensor.new" not in json.dumps(denied)
+
+
 def test_history_source_checks_and_mixed_day():
     s = summary()
     f = frame()
@@ -298,6 +355,18 @@ def hot_day(s, f, start, *, linked=True):
         r.update(current=21, request=False)
     s.observe(start + H, f)
     return item
+
+
+def test_expired_request_does_not_support_curve_advice_even_after_a_real_overlap():
+    s = summary()
+    f = frame()
+    f["rooms"]["0"].update(current_source="sensor.room", request_source="binary_sensor.valve")
+    for day in range(3):
+        hot_day(s, f, T + day * D)
+    today = T + 3 * D
+    f["rooms"]["0"]["request_until"] = today + 30 * M
+    item = hot_day(s, f, today)
+    assert item["code"] == "check_rooms" and item["repeat"]
 
 
 @pytest.mark.parametrize(

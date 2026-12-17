@@ -6,12 +6,14 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from math import isfinite
 from typing import TYPE_CHECKING, Any
 
-from homeassistant.core import CALLBACK_TYPE, Event, State, callback
+from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, State, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import (
     async_call_later,
     async_track_state_change_event,
@@ -93,6 +95,25 @@ def _request(token: Any) -> bool | None:
     return None
 
 
+def _knx_temperature(hass: HomeAssistant, thermostat: str) -> str | None:
+    """KNX YAML climates use the room-temperature group address as their first ID."""
+    registry = hass.data.get(er.DATA_REGISTRY)
+    climate = registry.async_get(thermostat) if registry else None
+    if not climate or climate.platform != "knx" or not climate.config_entry_id:
+        return None
+    match = re.fullmatch(r"(\d+/\d+/\d+)(?:_(?:\d+/\d+/\d+|None)){3}", climate.unique_id)
+    if not match:
+        return None
+    entity = registry.async_get_entity_id("sensor", "knx", match[1])
+    sensor = registry.async_get(entity) if entity else None
+    if not sensor or sensor.disabled_by or sensor.config_entry_id != climate.config_entry_id:
+        return None
+    kind = sensor.device_class or sensor.original_device_class
+    if not kind and (state := hass.states.get(entity)):
+        kind = state.attributes.get("device_class")
+    return entity if kind == "temperature" else None
+
+
 class AdvisorRuntime:
     """One observer per config entry. Keep state while loading, never wait on a device path."""
 
@@ -104,6 +125,8 @@ class AdvisorRuntime:
             self.hass, JournalStorage(self.hass, 1, f"{c.DOMAIN}_advisor_{co.system_id}")
         )
         self._subscriptions: list[CALLBACK_TYPE] = []
+        self._state_listeners: list[CALLBACK_TYPE] = []
+        self._room_sensors: dict[str, str] = {}
         self._timer: CALLBACK_TYPE | None = None
         self._loading: asyncio.Task | None = None
         self._buffer: list[tuple[datetime, dict]] = []
@@ -129,6 +152,7 @@ class AdvisorRuntime:
         }
         for zone in co.zones.values():
             ids.update((zone.entity_id, zone.hvac_action_entity))
+        ids.update(self._room_sensors.values())
         return {key for key in ids if key}
 
     def _remember(self, key: str, state: State | None, at: datetime | None = None) -> None:
@@ -142,15 +166,27 @@ class AdvisorRuntime:
         self._states[key] = _Reading(state.state, state.attributes, state.last_updated, reported)
 
     def _sync(self) -> None:
-        for key in self._watch():
+        # Resolve on audits as well as startup: KNX can load after the advisor.
+        self._room_sensors = {
+            key: sensor
+            for key, zone in self.co.zones.items()
+            if (sensor := _knx_temperature(self.hass, zone.entity_id))
+        }
+        watched = self._watch()
+        if watched != self._states.keys():
+            while self._state_listeners:
+                self._state_listeners.pop()()
+            for key in self._states.keys() - watched:
+                del self._states[key]
+            if watched:
+                for track in (async_track_state_change_event, async_track_state_report_event):
+                    self._state_listeners.append(track(self.hass, sorted(watched), self._changed))
+        for key in watched:
             self._remember(key, self.hass.states.get(key))
 
     @callback
     def start(self) -> None:
         self._sync()
-        if self._states:
-            for track in (async_track_state_change_event, async_track_state_report_event):
-                self._subscriptions.append(track(self.hass, sorted(self._states), self._changed))
         self._subscriptions.append(
             async_track_time_change(self.hass, self.recheck, minute=list(range(0, 60, 5)), second=0)
         )
@@ -183,6 +219,8 @@ class AdvisorRuntime:
             return
         # Reading all of hass.states here could collapse several telegrams into the last one.
         key = event.data["entity_id"]
+        if key not in self._states:
+            return
         self._remember(key, event.data["new_state"], event.time_fired)
         self._sample(event.time_fired.astimezone(self.summary.timezone), key)
 
@@ -236,6 +274,8 @@ class AdvisorRuntime:
     def stop(self) -> asyncio.Task | None:
         """Disarm callbacks before the entry goes away. Join only from the unload path."""
         self._closed = True
+        while self._state_listeners:
+            self._state_listeners.pop()()
         while self._subscriptions:
             self._subscriptions.pop()()
         if self._timer:
@@ -247,12 +287,29 @@ class AdvisorRuntime:
         co = self.co
         zone = co.zones[key]
         state = self._states.get(zone.entity_id)
-        valid = _fresh(state, now)
+        sensor = self._room_sensors.get(key)
+        # KNX climate reports changes, while the matching sensor reports every
+        # temperature telegram. Its reports must never confirm a pending write.
+        valid = (
+            _fresh(state, now)
+            if not sensor
+            else (
+                state is not None and state.state in ("heat", "off") and state.last_reported <= now
+            )
+        )
         attrs = state.attributes if valid else {}
         unit = attrs.get("temperature_unit", self.hass.config.units.temperature_unit)
         mode = state.state if valid else None
         on = True if mode == "heat" else False if mode == "off" else None
-        current = _temperature(attrs.get("current_temperature"), unit)
+        measurement = self._states.get(sensor) if sensor else state
+        if sensor:
+            current = (
+                _temperature(measurement.state, measurement.attributes.get("unit_of_measurement"))
+                if measurement and _fresh(measurement, now)
+                else None
+            )
+        else:
+            current = _temperature(attrs.get("current_temperature"), unit)
         target = _temperature(attrs.get("temperature"), unit)
         problem = None
         if state is None or state.state in ("unknown", "unavailable"):
@@ -263,6 +320,8 @@ class AdvisorRuntime:
             problem = "温标无法识别 · 请检查温控器单位。"
         elif on and target is None:
             problem = "实际设定缺失或无效 · 请检查温控器回读。"
+        elif on and sensor and current is None:
+            problem = "独立室温传感器读数无效或已过期 · 请检查传感器上报。"
         elif on and current is None:
             problem = "室温读数缺失或无效 · 请检查温控器回读。"
         request_state = state
@@ -275,14 +334,18 @@ class AdvisorRuntime:
         transition = schedule.next_transition(hour_ago)
         return {
             "source": zone.entity_id,
+            **({"current_source": sensor} if sensor else {}),
             "request_source": zone.hvac_action_entity,
             "on": on,
             "request": _request(token) if on else (False if on is False else None),
             "current": current,
             "target": target,
             "problem": problem,
-            "until": _until(state),
-            "request_until": _until(request_state),
+            "until": None if sensor else _until(state),
+            "current_until": _until(measurement),
+            "request_until": _until(request_state)
+            if zone.hvac_action_entity or not sensor
+            else None,
             "pending": zone.pending_command is not None,
             "manual": bool(zone.manual_override and zone.manual_override.is_active(now)),
             "fixed": zone.mode != c.ZONE_MODE_AUTO,
@@ -433,6 +496,50 @@ class AdvisorRuntime:
             history=not self.journal.error,
             can_advise=can_advise,
         )
+        # Only decorate authorized facts after diagnosis. Never extend a sample's lifetime.
+        for key, room in result["rooms"].items():
+            zone = self.co.zones[key]
+            if self.summary.rooms[key].source != zone.entity_id:
+                continue
+            if sensor := room.get("current_source"):
+                reading = self._states.get(sensor)
+                if (
+                    room["current"] is None
+                    and reading
+                    and now.timestamp() - reading.last_reported.timestamp() >= _MAX_AGE
+                ):
+                    value = _temperature(
+                        reading.state, reading.attributes.get("unit_of_measurement")
+                    )
+                    if value is not None:
+                        room["last_reading"] = {
+                            "reported_at": reading.last_reported.isoformat(),
+                            "current": value,
+                        }
+                continue
+            if room["status"] != "unknown":
+                continue
+            state = self._states.get(zone.entity_id)
+            if (
+                not state
+                or state.state not in ("heat", "off")
+                or now.timestamp() - state.last_reported.timestamp() < _MAX_AGE
+            ):
+                continue
+            attrs = state.attributes
+            unit = attrs.get("temperature_unit", self.hass.config.units.temperature_unit)
+            current = _temperature(attrs.get("current_temperature"), unit)
+            target = (
+                _temperature(attrs.get("temperature"), unit)
+                if zone.pending_command is None
+                else None
+            )
+            if current is not None or target is not None:
+                room["last_reading"] = {
+                    "reported_at": state.last_reported.isoformat(),
+                    "current": current,
+                    "target": target,
+                }
         if self.journal.error:
             result["error"] = self.journal.error
         elif self.summary.warnings:

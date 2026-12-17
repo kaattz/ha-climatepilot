@@ -66,10 +66,19 @@ def joint_key(joint: Row, kind: str, members: list[str]) -> str:
     return _key(kind, members)
 
 
+def _room_sources(raw: Row) -> list[str | None]:
+    """Keep the original policy and comparison keys for rooms without a separate probe."""
+    sources = [raw.get("source"), raw.get("request_source")]
+    if raw.get("current_source"):
+        sources.append(raw["current_source"])
+    return sources
+
+
 @dataclass(frozen=True, slots=True)
 class Room:
     source: str | None
     request_source: str | None
+    current_source: str | None
     on: bool | None
     request: bool | None
     current: float | None
@@ -84,8 +93,10 @@ class Room:
         fresh = ts < raw["until"]
         on = raw.get("on") if fresh else None
         request = raw.get("request") if fresh and ts < raw["request_until"] else None
-        current = number(raw.get("current")) if fresh else None
+        current = number(raw.get("current")) if ts < raw["current_until"] else None
         target = number(raw.get("target")) if fresh else None
+        if raw.get("current_source") and (on is None or raw.get("pending")):
+            target = None
         if on is False:
             status = "off"
             request = False
@@ -108,12 +119,13 @@ class Room:
         return cls(
             raw.get("source"),
             raw.get("request_source"),
+            raw.get("current_source"),
             on,
             request,
             current,
             target,
             status,
-            _key(raw.get("source"), raw.get("request_source"), raw.get("schedule"), limits),
+            _key(*_room_sources(raw), raw.get("schedule"), limits),
             bool(raw.get("manual")),
             any(raw.get(key) for key in ("manual", "fixed", "aux")),
         )
@@ -184,6 +196,7 @@ def _empty_room(room: Room) -> Row:
     return {
         "source": room.source,
         "request_source": room.request_source,
+        **({"current_source": room.current_source} if room.current_source else {}),
         "policy": room.policy,
         "seconds": 0,
         "ok": 0,
@@ -277,7 +290,14 @@ def _sample(frame: Row, ts: float, gap: float) -> Row:
         return min(bound, expires) if bound is not None else expires
 
     rooms = {
-        k: {**r, "until": until(r.get("until")), "request_until": until(r.get("request_until"))}
+        k: {
+            **r,
+            "until": until(r.get("until")),
+            "request_until": until(r.get("request_until")),
+            "current_until": until(
+                r.get("current_until") if r.get("current_source") else r.get("until")
+            ),
+        }
         for k, r in frame.get("rooms", {}).items()
     }
     result = {
@@ -469,7 +489,7 @@ class DailySummary:
         deadlines = {frame[k]["until"] for k in ("heating", "dhw")}
         deadlines.add(frame["outdoor_until"])
         for r in frame["rooms"].values():
-            deadlines.update((r["until"], r["request_until"]))
+            deadlines.update((r["until"], r["request_until"], r["current_until"]))
         # There is nothing to integrate beyond the last known deadline.
         # Leave outage dates absent, including after a prolonged clock jump.
         stop = min(end, max(deadlines))
@@ -490,7 +510,7 @@ class DailySummary:
         row = self._day(ts)
         self.limits = _limits(f)
         rooms = {k: Room.read(r, ts, self.limits) for k, r in f["rooms"].items()}
-        sources = {k: [r.source, r.request_source] for k, r in rooms.items()}
+        sources = {k: _room_sources(r) for k, r in f["rooms"].items()}
         heat = Circuit.read(f["heating"], ts, CIRCUIT_HEATING)
         tap = Circuit.read(f["dhw"], ts, CIRCUIT_DHW)
         short = number(f.get("short_seconds")) or DEFAULT_SHORT_CYCLE_SECONDS
@@ -514,8 +534,11 @@ class DailySummary:
         for k, r in rooms.items():
             prior = self.rooms.get(k)
             run = self._runs.get(k, Run())
-            if not prior or r.policy != prior.policy or prior.target != r.target:
+            if not prior or r.policy != prior.policy:
                 run = Run()
+            elif prior.target != r.target:
+                # An independent request can span a pending or changed target.
+                run = Run(request=run.request if r.current_source else None)
             if self.control != control:
                 run.linked = False
                 run.overlap = None
@@ -548,7 +571,11 @@ class DailySummary:
     @staticmethod
     def _room_day(row: Row, k: str, r: Room) -> Row:
         rec = row["rooms"].setdefault(k, _empty_room(r))
-        if (rec["source"], rec["request_source"]) != (r.source, r.request_source):
+        if (
+            rec["source"] != r.source
+            or rec["request_source"] != r.request_source
+            or rec.get("current_source") != r.current_source
+        ):
             rec["mixed"] = True
         if rec["policy"] != r.policy:
             rec["changed"] = True
@@ -824,6 +851,10 @@ def _validate(key: str, row: Row) -> None:
             "manual request overlap",
         )
         sources.extend((rec["source"], rec["request_source"]))
+        if "current_source" in rec:
+            if not rec["current_source"]:
+                raise ValueError("missing room temperature source")
+            sources.append(rec["current_source"])
         if not isinstance(rec["policy"], str):
             raise ValueError("invalid source")
     if any(src is not None and not isinstance(src, str) for src in sources):

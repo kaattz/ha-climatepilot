@@ -19,13 +19,18 @@ All three are only visible when the real object is constructed and driven.
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from homeassistant.core import HomeAssistant, SupportsResponse
+from homeassistant.const import EVENT_CALL_SERVICE, EVENT_HOMEASSISTANT_STOP, RESTART_EXIT_CODE
+from homeassistant.core import CoreState, HomeAssistant, SupportsResponse
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import frame
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -1102,6 +1107,393 @@ def verified_controller(hass, **extra):
     coordinator._started_at = T0 - timedelta(hours=1)
     pin_clock(coordinator)
     return coordinator
+
+
+def _rinnai(hass, initial=40, **options):
+    """The integration ignores temperature writes in standby without raising."""
+    c = verified_controller(hass, **options)
+    registry = {BOILER: SimpleNamespace(platform="rinnai")}
+    hass.data[er.DATA_REGISTRY] = SimpleNamespace(async_get=registry.get)
+    # Already at the room targets: no unrelated thermostat echo timers.
+    for entity in (LIVING, MASTER):
+        set_state(hass, entity, "heat", {**hass.states.get(entity).attributes, "temperature": 22})
+    attrs = {**hass.states.get(BOILER).attributes, "temperature": initial}
+    set_state(hass, BOILER, "off", attrs)
+    set_state(hass, OUTDOOR, "12")  # 41 °C
+    hass.states.get(OUTDOOR).last_updated = T0
+    return c, attrs
+
+
+def _boiler_calls(hass):
+    return [
+        (svc, data.get("temperature", data.get("hvac_mode")))
+        for svc, data in calls_to(hass, "climate")
+        if data["entity_id"] == BOILER
+    ]
+
+
+async def _ignite(c):
+    for sec in (0, 60, 240):
+        await run_cycle(c, T0 + timedelta(seconds=sec))
+
+
+RESTART_AT = T0 + timedelta(minutes=6)
+
+
+async def _stop_with_knx_teardown(hass, case="supervisor"):
+    """Play the HA service, STOP event, then KNX going away before the boiler."""
+    co, attrs = _rinnai(hass, 41)
+    await _ignite(co)
+    set_state(hass, BOILER, "heat", attrs)
+    await run_cycle(co, RESTART_AT)
+    assert co.state_machine.heat_requested
+    hass._climatepilot_calls.clear()
+    pin_clock(co, RESTART_AT)
+    del co.async_shutdown_listeners
+    co.store.async_save = AsyncMock()
+    with patch.object(co, "_start_advisor"):
+        co.async_setup_listeners()
+    try:
+        if case != "core":
+            hass.bus.async_fire(
+                EVENT_CALL_SERVICE,
+                {
+                    "domain": "homeassistant",
+                    "service": "restart",
+                    "service_data": {"safe_mode": case == "safe_mode"},
+                },
+            )
+            await hass.async_block_till_done()
+        if case == "stop":
+            hass.bus.async_fire(EVENT_CALL_SERVICE, {"domain": "homeassistant", "service": "stop"})
+            await hass.async_block_till_done()
+        if case == "expired":
+            pin_clock(co, RESTART_AT + timedelta(seconds=121))
+        if case == "paused":
+            co.control_mode = "paused"
+        async with co.cycle_lock:
+            if case == "queued":
+                set_state(hass, LIVING, "unavailable")
+                await asyncio.sleep(0)
+            if case != "running":
+                hass.exit_code = RESTART_EXIT_CODE if case in {"core", "safe_mode"} else 0
+                hass.set_state(CoreState.stopping)
+                hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
+        set_state(hass, LIVING, "unavailable")
+        set_state(hass, MASTER, "unavailable")
+        await hass.async_block_till_done()
+        # An audit or refresh already queued on the cycle lock must also be safe.
+        await co._async_update_data()
+        if case not in {"core", "supervisor"}:
+            assert _boiler_calls(hass) == [("set_hvac_mode", "off")]
+            return None
+        assert not _boiler_calls(hass)
+        assert co.state_machine.heat_requested and co.state_machine.last_off_at is None
+        saved = co.store.async_save.await_args.args[0]
+        assert saved["heat_source"]["heat_requested"]
+        return saved
+    finally:
+        co.async_shutdown_listeners()
+        hass.set_state(CoreState.not_running)
+        hass.exit_code = 0
+
+
+@pytest.mark.parametrize("case", ["running", "queued", "paused", "stop", "safe_mode", "expired"])
+async def test_restart_intent_alone_does_not_bypass_protection(hass, case):
+    await _stop_with_knx_teardown(hass, case)
+
+
+async def _resume_heat(hass, saved, *, knx_first=False, read_only=False, **options):
+    co = verified_controller(hass, **options)
+    co._started_at = RESTART_AT + timedelta(seconds=50)
+    pin_clock(co, co._started_at)
+    disk = saved.copy()
+
+    async def save(payload):
+        nonlocal disk
+        if not read_only:
+            disk = payload.copy()
+
+    co.store.async_load = AsyncMock(side_effect=lambda: disk.copy())
+    co.store.async_save = AsyncMock(side_effect=save)
+    if knx_first:
+        set_state(hass, BOILER, "unavailable")
+    for room in (LIVING, MASTER):
+        set_state(hass, room, "off" if knx_first else "unavailable")
+    await co._async_update_data()
+    return co
+
+
+@pytest.mark.parametrize("case", ["core", "supervisor"])
+async def test_restart_boiler_back_before_knx_keeps_owned_heat(hass, case):
+    saved = await _stop_with_knx_teardown(hass, case)
+    co = await _resume_heat(hass, saved)
+    start = co._started_at
+    assert not _boiler_calls(hass)
+    assert co.active_zone_count == 0 and co.unknown_zone_count == 2
+    assert co.state_machine.heat_requested
+    for state, attrs in (
+        ("off", {"temperature": None}),
+        ("off", {"temperature": 22}),
+        ("heat", {"temperature": 22}),
+    ):
+        for room in (LIVING, MASTER):
+            set_state(hass, room, state, attrs)
+        await run_cycle(co, start + timedelta(seconds=5))
+    install_entities(hass)
+    await run_cycle(co, start + timedelta(seconds=12))
+    assert co.active_zone_count == 2
+    assert co.state_machine.heat_requested and co.state_machine.last_off_at is None
+    assert not _boiler_calls(hass)
+    set_state(hass, MASTER, "unavailable")
+    await run_cycle(co, start + timedelta(seconds=13))
+    assert _boiler_calls(hass) == [("set_hvac_mode", "off")]
+
+
+async def test_restart_knx_off_before_boiler_then_incomplete_action(hass):
+    """Field order: KNX off at +0, boiler heat at +14, room actions at +25."""
+    saved = await _stop_with_knx_teardown(hass)
+    co = await _resume_heat(hass, saved, knx_first=True)
+    start = co._started_at
+    set_state(hass, BOILER, "heat", {"temperature": 41})
+    await run_cycle(co, start + timedelta(seconds=14))
+    set_state(hass, LIVING, "heat", {"temperature": 22})
+    await run_cycle(co, start + timedelta(seconds=25))
+    install_entities(hass)
+    await run_cycle(co, start + timedelta(seconds=26))
+    assert not _boiler_calls(hass)
+    assert co.state_machine.heat_requested and co.state_machine.last_off_at is None
+    assert co.active_zone_count == 2
+
+
+@pytest.mark.parametrize("grace", [30, 120, 300])
+async def test_restart_missing_room_protection_has_fixed_deadline(hass, grace):
+    saved = await _stop_with_knx_teardown(hass)
+    co = await _resume_heat(hass, saved, startup_grace=grace)
+    end = co._started_at + timedelta(seconds=min(grace, 120))
+    await run_cycle(co, end - timedelta(seconds=1))
+    assert not _boiler_calls(hass)
+    assert 1 <= co._next_wakeup_delay(end - timedelta(seconds=1)) <= 2
+    await run_cycle(co, end)
+    assert _boiler_calls(hass) == [("set_hvac_mode", "off")]
+    assert not co.state_machine.heat_requested
+
+
+@pytest.mark.parametrize("reason", ["pause", "second_loss", "off_then_lost"])
+async def test_restart_one_room_pending_cannot_mask_stop_or_new_loss(hass, reason):
+    saved = await _stop_with_knx_teardown(hass)
+    co = await _resume_heat(hass, saved)
+    if reason == "off_then_lost":
+        set_state(hass, LIVING, "off", {"temperature": 22})
+    else:
+        set_state(hass, LIVING, "heat", {"hvac_action": "heating", "temperature": 22})
+    await run_cycle(co, co._started_at + timedelta(seconds=1))
+    assert not _boiler_calls(hass)
+    if reason == "pause":
+        co.control_mode = "paused"
+    else:
+        set_state(hass, LIVING, "unavailable")
+    await run_cycle(co, co._started_at + timedelta(seconds=2))
+    assert _boiler_calls(hass) == [("set_hvac_mode", "off")]
+
+
+@pytest.mark.parametrize(
+    "case", ["legacy", "stale", "future", "malformed", "room", "consumed", "read_only"]
+)
+async def test_restart_only_fresh_matching_handoff_can_delay_protection(hass, case):
+    saved = await _stop_with_knx_teardown(hass)
+    if case == "legacy":
+        del saved["restart_heat_at"]
+    elif case == "stale":
+        saved["restart_heat_at"] -= 121
+    elif case == "future":
+        saved["restart_heat_at"] += 300
+    elif case == "malformed":
+        saved["restart_heat_at"] = "bad"
+    elif case == "room":
+        saved["stat_sources"]["bindings"]["living_room"][0] = GUEST
+    elif case == "consumed":
+        first = await _resume_heat(hass, saved)
+        assert not _boiler_calls(hass)
+        saved = first.store.async_save.await_args.args[0]
+        assert "restart_heat_at" not in saved
+    co = await _resume_heat(hass, saved, read_only=case == "read_only")
+    assert _boiler_calls(hass) == [("set_hvac_mode", "off")]
+    assert not co.state_machine.heat_requested
+
+
+@pytest.mark.parametrize("case", ["external", "boiler"])
+async def test_restart_never_claims_external_heat(hass, case):
+    saved = await _stop_with_knx_teardown(hass)
+    if case == "external":
+        saved["heat_source"]["heat_requested"] = False
+    else:
+        saved["sources"]["boiler"] = "climate.other"
+    co = await _resume_heat(hass, saved)
+    await run_cycle(co, co._started_at + timedelta(seconds=121))
+    assert not co.state_machine.heat_requested
+    assert not _boiler_calls(hass)
+
+
+@pytest.mark.parametrize("initial", [40, 42, 52])
+async def test_rinnai_waits_for_heat_then_calibrates_once_even_inside_hysteresis(hass, initial):
+    c, attrs = _rinnai(hass, initial)
+    c.weather.note_applied(41, T0)
+    await _ignite(c)
+    assert c.compensation.executable_suggested == 41 and not c.compensation.should_apply
+    assert _boiler_calls(hass) == [("set_hvac_mode", "heat")]
+    assert c.state_machine.heat_requested and not c.supply_readback_pending
+    assert "等待" in c.heat_summary and c.heat_state == "prepare"
+    assert 120 <= c._next_wakeup_delay(T0 + timedelta(seconds=240)) <= 121
+    await run_cycle(c, T0 + timedelta(seconds=245))
+    assert not any(e["category"] == "supply" for e in c.timeline)
+    set_state(hass, BOILER, "heat", attrs)
+    for sec in (250, 260, 421):
+        await run_cycle(c, T0 + timedelta(seconds=sec))
+    assert _boiler_calls(hass) == [("set_hvac_mode", "heat"), ("set_temperature", 41)]
+    assert c.last_commanded_supply_at == T0 + timedelta(seconds=250)
+    assert c.supply_readback_pending and not c.supply_readback_mismatch
+    set_state(hass, BOILER, "heat", {**attrs, "temperature": 41})
+    await run_cycle(c, T0 + timedelta(seconds=425))
+    assert not c.supply_readback_pending and not c.supply_readback_mismatch
+    assert c.heat_state == "heating"
+    events = [e["category"] for e in c.timeline if e["category"] in ("heat_command", "supply")]
+    assert events == ["heat_command", "supply"]
+
+
+@pytest.mark.parametrize("initial", [56, None, 39, 40.5])
+async def test_rinnai_never_starts_with_out_of_range_or_invalid_setting(hass, initial):
+    c, attrs = _rinnai(hass, initial)
+    await _ignite(c)
+    await run_cycle(c, T0 + timedelta(seconds=245))
+    assert not _boiler_calls(hass) and not c.state_machine.heat_requested
+    assert "水温" in c.heat_summary and not c.supply_readback_pending
+    assert [e["category"] for e in c.timeline].count("heat_start_failed") == 1
+    set_state(hass, BOILER, "off", {**attrs, "temperature": 41})
+    await run_cycle(c, T0 + timedelta(seconds=250))
+    set_state(hass, BOILER, "heat", {**attrs, "temperature": 41})
+    await run_cycle(c, T0 + timedelta(seconds=255))
+    assert _boiler_calls(hass) == [("set_hvac_mode", "heat")]
+
+
+async def test_rinnai_timeout_does_not_keep_starting_or_claim_a_supply_write(hass):
+    c, _ = _rinnai(hass)
+    await _ignite(c)
+    for sec in (360, 361, 900):
+        await run_cycle(c, T0 + timedelta(seconds=sec))
+    assert _boiler_calls(hass) == [("set_hvac_mode", "heat")]
+    assert "超时" in c.heat_summary and c.heat_state != "heating"
+    assert c.last_commanded_supply is None and not c.supply_readback_mismatch
+    assert [e["category"] for e in c.timeline].count("heat_start_failed") == 1
+
+
+@pytest.mark.parametrize("stop", ["pause", "fault"])
+async def test_rinnai_revokes_a_late_mode_echo_after_stop(hass, stop):
+    c, attrs = _rinnai(hass)
+    await _ignite(c)
+    if stop == "pause":
+        c.control_mode = "paused"
+    else:
+        set_state(hass, MASTER, "unavailable")
+    await run_cycle(c, T0 + timedelta(seconds=241))
+    assert c.state_machine.heat_requested
+    set_state(hass, BOILER, "heat", attrs)
+    await run_cycle(c, T0 + timedelta(seconds=250))
+    assert _boiler_calls(hass) == [("set_hvac_mode", "heat"), ("set_hvac_mode", "off")]
+    assert not c.state_machine.heat_requested
+
+
+@pytest.mark.parametrize(
+    ("mode", "initial", "starts"),
+    [
+        ("apply", 56, False),
+        ("apply", None, False),
+        ("apply", 40, True),
+        ("suggest", 40, True),
+    ],
+)
+async def test_rinnai_stale_weather_keeps_range_guard_without_setting_supply(
+    hass, mode, initial, starts
+):
+    c, attrs = _rinnai(hass, initial, weather_mode=mode)
+    set_state(hass, OUTDOOR, "unavailable")
+    await _ignite(c)
+    if starts:
+        set_state(hass, BOILER, "heat", attrs)
+        await run_cycle(c, T0 + timedelta(seconds=245))
+    assert _boiler_calls(hass) == ([("set_hvac_mode", "heat")] if starts else [])
+
+
+async def test_rinnai_uses_latest_weather_and_stops_at_unconfirmed_supply(hass):
+    c, attrs = _rinnai(hass)
+    await _ignite(c)
+    set_state(hass, OUTDOOR, "6")
+    hass.states.get(OUTDOOR).last_updated = T0 + timedelta(seconds=241)
+    set_state(hass, BOILER, "heat", attrs)
+    for sec in (242, 422, 600):
+        await run_cycle(c, T0 + timedelta(seconds=sec))
+    assert _boiler_calls(hass) == [("set_hvac_mode", "heat"), ("set_temperature", 43)]
+    assert c.supply_readback_mismatch and not c.supply_readback_pending
+
+
+@pytest.mark.parametrize("change", ["pause", "fault", "idle", "manual", "weather", "suggest"])
+async def test_rinnai_rechecks_conditions_during_start(hass, change):
+    c, attrs = _rinnai(hass)
+    await _ignite(c)
+    if change == "pause":
+        c.control_mode = "paused"
+    elif change == "fault":
+        set_state(hass, LIVING, "unavailable")
+    elif change == "idle":
+        for entity in (LIVING, MASTER):
+            idle = {**hass.states.get(entity).attributes, "hvac_action": "idle"}
+            set_state(hass, entity, "heat", idle)
+    elif change == "manual":
+        attrs["temperature"] = 44
+    elif change == "weather":
+        set_state(hass, OUTDOOR, "unavailable")
+    elif change == "suggest":
+        c.weather = c._build_weather(full_options(weather_mode="suggest"))
+    set_state(hass, BOILER, "heat", attrs)
+    for sec in (241, 245):
+        await run_cycle(c, T0 + timedelta(seconds=sec))
+    expected = [("set_hvac_mode", "heat")]
+    if change in ("pause", "fault"):
+        expected.append(("set_hvac_mode", "off"))
+    assert _boiler_calls(hass) == expected
+    assert c.last_commanded_supply is None
+
+
+async def test_rinnai_standby_manual_write_never_turns_on_heat(hass):
+    c, _ = _rinnai(hass)
+    with pytest.raises(HomeAssistantError, match="采暖"):
+        await c.async_set_supply_temperature(41)
+    assert not _boiler_calls(hass) and not c.supply_readback_pending
+
+
+async def test_rinnai_failed_heat_request_does_not_start_supply_wait(hass):
+    c, _ = _rinnai(hass)
+    with patch.object(c.adapter, "async_set_hvac_mode", AsyncMock(return_value=False)):
+        await _ignite(c)
+    assert not _boiler_calls(hass)
+    assert not c.state_machine.heat_requested and not c.supply_readback_pending
+    assert "失败" in c.heat_summary
+
+
+async def test_rinnai_failed_supply_after_heat_can_still_revoke(hass):
+    c, attrs = _rinnai(hass)
+    await _ignite(c)
+    set_state(hass, BOILER, "heat", attrs)
+    write = AsyncMock(return_value=False)
+    with patch.object(c.adapter, "async_set_supply_temperature", write):
+        for sec in (242, 244):
+            await run_cycle(c, T0 + timedelta(seconds=sec))
+        write.assert_awaited_once_with(BOILER, 41)
+    assert c.state_machine.heat_requested and not c.supply_readback_pending
+    assert "失败" in c.supply_summary
+    c.control_mode = "paused"
+    await run_cycle(c, T0 + timedelta(seconds=250))
+    assert _boiler_calls(hass) == [("set_hvac_mode", "heat"), ("set_hvac_mode", "off")]
 
 
 async def test_heating_reminder_keeps_control_sequence_with_slow_forecast(hass):

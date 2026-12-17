@@ -20,13 +20,15 @@ import asyncio
 import logging
 import uuid
 from collections import deque
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EVENT_CALL_SERVICE, EVENT_HOMEASSISTANT_STOP, RESTART_EXIT_CODE
 from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.debounce import Debouncer
 from homeassistant.helpers.event import (
     async_call_later,
@@ -107,6 +109,7 @@ from .const import (
     FEEDBACK_VALID,
     FSM_DEGRADED,
     FSM_HEATING,
+    FSM_PREPARE,
     FSM_STATES,
     HVAC_ACTION_HEATING,
     HVAC_MODE_HEAT,
@@ -137,7 +140,7 @@ from .heat_source import (
     HeatSourceStateMachine,
 )
 from .heating_reminder import HeatingReminder
-from .heating_switches import HeatingSwitches
+from .heating_switches import ECHO_TIMEOUT, HeatingSwitches
 from .models import (
     AuxLoadConfig,
     Schedule,
@@ -157,6 +160,7 @@ from .zone_combinations import CombinationReport, ZoneCombinationTracker
 from .zone_coordinator import ZoneCoordinator, zone_request
 
 _LOGGER = logging.getLogger(__name__)
+RESTART_WINDOW = 120  # seconds, independent of a longer configured startup grace
 
 #: Debounce for the event-driven path (design doc 2: 15-minute polling replaced
 #: by events plus a period consistency check).
@@ -172,6 +176,14 @@ REVOKE_RETRY_INTERVAL = 30.0
 #: tight-loops or fires milliseconds before a state-machine deadline expires.
 WAKEUP_MIN_DELAY = 1.0
 WAKEUP_MARGIN = 0.5
+
+
+@dataclass(slots=True)
+class _RinnaiStart:
+    """One accepted heat request, not yet confirmed by the climate entity."""
+
+    previous_supply: float
+    deadline: datetime
 
 
 class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -271,6 +283,8 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._previous_burning: bool | None = None
         self._supply_status: str | None = None
         self._start_failure: str | None = None
+        self._rinnai_start: _RinnaiStart | None = None
+        self._startup_supply_hold: str | None = None
         self.last_commanded_supply: float | None = None
         self.last_commanded_supply_at: datetime | None = None
         self.supply_readback_mismatch = False
@@ -294,6 +308,10 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         self._zone_slot_keys: dict[str, tuple[Any, ...] | None] = {}
         self._started_at: datetime = dt_util.now()
+        self._stop_intent: tuple[datetime, bool] | None = None
+        self._pending_room_loss = False
+        # Rooms awaiting their first action, with the latest mode seen in this boot.
+        self._restart_waiting: dict[str, str | None] = {}
         self._unsubscribers: list[CALLBACK_TYPE] = []
         self.cycle_lock = asyncio.Lock()
         self._heating = HeatingSwitches(self)
@@ -466,6 +484,8 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     @property
     def heat_state(self) -> str:
+        if self._rinnai_start and self.state_machine.state == FSM_HEATING:
+            return FSM_DEGRADED if self._start_failure else FSM_PREPARE
         return self.state_machine.state if self.state_machine else FSM_DEGRADED
 
     @property
@@ -556,6 +576,10 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return self._start_failure
         if self._revoke_failures and self.state_machine.heat_requested:
             return "撤销采暖请求失败 · 尚未确认停止"
+        if self._rinnai_start and self.heat_state == FSM_PREPARE:
+            return "已请求采暖 · 等待锅炉确认开启"
+        if self._startup_supply_hold and self.heat_state == FSM_HEATING:
+            return self._startup_supply_hold
         active = [z.name or z.zone_id for z in self.zones.values() if self._zone_demands_heat(z)]
         unknown = [z.name or z.zone_id for z in self.zones.values() if zone_request(z) is None]
         if public:
@@ -660,6 +684,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._previous_overrides = current
 
     def _note_supply_write(self, now: datetime, previous: float | None, target: float) -> None:
+        self._startup_supply_hold = None
         self.last_commanded_supply = target
         self.last_commanded_supply_at = now
         self.supply_readback_mismatch = False
@@ -770,6 +795,12 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             immediate=False,
             function=self._async_save_state,
         )
+        self._unsubscribers.append(
+            self.hass.bus.async_listen(EVENT_CALL_SERVICE, self._handle_stop_intent)
+        )
+        self._unsubscribers.append(
+            self.hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, self._async_save_for_restart)
+        )
 
         # Register the independent raw observer before any debounced control callback.
         self._start_advisor()
@@ -839,8 +870,63 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     # Event plumbing
     # ------------------------------------------------------------------
     @callback
+    def _handle_stop_intent(self, event: Event) -> None:
+        """Supervisor can handle restart without setting Core's restart exit code."""
+        data = event.data
+        if data.get("domain") != "homeassistant" or data.get("service") not in ("restart", "stop"):
+            return
+        restart = data["service"] == "restart" and not (data.get("service_data") or {}).get(
+            "safe_mode"
+        )
+        self._stop_intent = self._now(), restart
+
+    def _normal_restart(self) -> bool:
+        # A service call alone may fail configuration validation.
+        if not self.hass.is_stopping:
+            return False
+        if self._stop_intent is not None:
+            at, restart = self._stop_intent
+            if 0 <= (self._now() - at).total_seconds() <= RESTART_WINDOW:
+                return restart
+        return self.hass.exit_code == RESTART_EXIT_CODE
+
+    def _can_keep_heat(self) -> bool:
+        return (
+            self.control_mode == CONTROL_MODE_COORDINATE
+            and self.state_machine.heat_requested
+            and not self._heating.pending
+            and not self._heating.retry_stop
+            and not self._revoke_failures
+        )
+
+    def _preserve_heat_at_shutdown(self) -> bool:
+        return (
+            self._normal_restart()
+            and self._can_keep_heat()
+            and self.heat_state == FSM_HEATING
+            and not self._pending_room_loss
+            and not self.unknown_zone_count
+        )
+
+    async def _async_save_for_restart(self, _event: Event) -> None:
+        """Include commands newer than the last debounced save in HA's final write."""
+        if not self._normal_restart():
+            return
+        async with self.cycle_lock:
+            if self._loaded and not self._unloaded:
+                await self._async_save_state()
+
+    @callback
     def _handle_state_event(self, event: Event) -> None:
         """Schedule a debounced control refresh via DataUpdateCoordinator."""
+        # A real outage can be queued behind the cycle lock before HA stops.
+        if not self.hass.is_stopping:
+            entity = event.data["entity_id"]
+            state = event.data.get("new_state")
+            if (state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN)) and any(
+                entity in (zone.entity_id, zone.hvac_action_entity) for zone in self.zones.values()
+            ):
+                self._pending_room_loss = True
         self.hass.async_create_task(self.async_request_refresh())
 
     async def _async_debounced_refresh(self) -> None:
@@ -916,6 +1002,9 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             remaining = 180 - (now - self.last_commanded_supply_at).total_seconds()
             delays.append(max(WAKEUP_MIN_DELAY, remaining + WAKEUP_MARGIN))
 
+        if self._rinnai_start and now < self._rinnai_start.deadline:
+            delays.append((self._rinnai_start.deadline - now).total_seconds() + WAKEUP_MARGIN)
+
         for deadline in self._zone_retry_deadlines:
             remaining = (deadline - now).total_seconds()
             if remaining > 0.0:
@@ -970,6 +1059,10 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         async with self.cycle_lock:
             if self._unloaded:
                 return self.data or {}
+            # KNX tears down before the boiler. Ignore that refresh *before*
+            # syncing zones or letting the FSM relinquish our live request.
+            if self._preserve_heat_at_shutdown():
+                return self.data or {}
             return await self._async_run_cycle()
 
     async def _async_run_cycle(self, *, panel_command: bool = False) -> dict[str, Any]:
@@ -983,6 +1076,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             self._record_control_mode(now)
             await self._async_sync_zones(now)
+            self._pending_room_loss = False
             await self._heating.async_advance(now)
             self._async_arbitrate_zones(now)
             self._record_overrides(now)
@@ -1336,9 +1430,72 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         cfg = self.aux_controller.config
         return cfg.is_night(now.timetz().replace(tzinfo=None))
 
+    def _is_rinnai(self, entity_id: str) -> bool:
+        registry = getattr(self.hass, "data", {}).get(er.DATA_REGISTRY)
+        entry = registry.async_get(entity_id) if registry else None
+        return entry is not None and entry.platform == "rinnai"
+
+    def _check_rinnai_start(self, snapshot: ClimateSnapshot) -> str | None:
+        """Standby rejects set_temperature. Only start at an allowed existing setting."""
+        current = snapshot.temperature
+        if current is None or snapshot.min_temp is None or snapshot.max_temp is None:
+            return "锅炉设定水温无法确认 · 暂未启动采暖"
+        curve = self.weather.curve
+        legal = snap_supply(
+            current,
+            max(curve.supply_min, snapshot.min_temp),
+            min(curve.supply_max, snapshot.max_temp),
+            snapshot.target_step or 0,
+            origin=snapshot.min_temp,
+        )
+        if legal != current:
+            return f"锅炉设定水温 {current:g}℃ 不在允许档位内 · 暂未启动采暖"
+        return None
+
+    def _waiting_for_restart_feedback(self, now: datetime) -> bool:
+        """Protect only a room's first readback, never a second outage."""
+        if not self._restart_waiting:
+            return False
+        remaining = (
+            min(self._startup_grace, RESTART_WINDOW) - (now - self._started_at).total_seconds()
+        )
+        if remaining <= 0 or not self._can_keep_heat():
+            self._restart_waiting.clear()
+            return False
+        missing = False
+        for key, zone in self.zones.items():
+            if key not in self._restart_waiting:
+                if zone_request(zone) is None:
+                    self._restart_waiting.clear()
+                    return False
+                continue
+            # KNX can publish off, then heat, then its first action. A lost
+            # mode after either of those reports is already a new outage.
+            if zone.hvac_mode is None and self._restart_waiting[key] is not None:
+                self._restart_waiting.clear()
+                return False
+            self._restart_waiting[key] = zone.hvac_mode
+            if zone_request(zone) is None:
+                missing = True
+            elif zone.hvac_mode != HVAC_MODE_OFF:
+                del self._restart_waiting[key]
+        if not missing:
+            return False
+        self.heat_decision = HeatSourceDecision(
+            state=self.heat_state,
+            decision=DECISION_NONE,
+            target_mode=None,
+            target_supply=None,
+            wait_seconds=remaining,
+            reason_codes=(REASON_RECOVERY_GRACE,),
+        )
+        return True
+
     async def _async_evaluate_heat_source(
         self, now: datetime, snapshot: ClimateSnapshot | None
     ) -> None:
+        if self._waiting_for_restart_feedback(now):
+            return
         caps = self.state_machine.capabilities
         boiler_available = True
         boiler_mode: str | None = None
@@ -1365,6 +1522,21 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ):
             eval_mode = CONTROL_MODE_OBSERVE
 
+        starting = self._rinnai_start
+        if starting and boiler_mode == HVAC_MODE_OFF and now < starting.deadline:
+            # The old 'off' is not a stop confirmation. Preserve ownership until
+            # the echo so a pause/fault can revoke even a late start.
+            self.heat_decision = HeatSourceDecision(
+                state=FSM_PREPARE,
+                decision=DECISION_NONE,
+                target_mode=None,
+                target_supply=None,
+                wait_seconds=None,
+                reason_codes=("awaiting_heat_confirmation",),
+            )
+            self._supply_status = "等待锅炉确认开启后再调温"
+            return
+
         data = HeatSourceInput(
             now=now,
             active_zones=self.active_zone_count,
@@ -1374,13 +1546,23 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             boiler_available=boiler_available,
             zones_faulted=self.unknown_zone_count > 0,
         )
-        # A new request must not inherit a higher setpoint left on the boiler.
-        # Only the interval/hysteresis gates can be bypassed, never freshness
-        # or permission. The FSM still decides whether heating may start.
+        # A new request bypasses interval/hysteresis only. Rinnai accepts a
+        # supply write only after heat mode, so defer that exception to its echo.
         compensation = self.compensation
         supply = None
         previous_failure = self._start_failure
         self._start_failure = None
+        rinnai = caps is not None and self._is_rinnai(caps.entity_id)
+        confirmed = False
+        if starting and snapshot and boiler_mode == HVAC_MODE_HEAT:
+            self._rinnai_start = None
+            confirmed = rinnai and now < starting.deadline
+            if snapshot.temperature is None:
+                self._startup_supply_hold = "开机时无法读取锅炉设定水温 · 暂停自动调温"
+            elif snapshot.temperature != starting.previous_supply:
+                self._startup_supply_hold = "开机时锅炉设定水温已变化 · 暂停自动调温"
+        if self._startup_supply_hold:
+            self._supply_status = self._startup_supply_hold
         if (
             self.weather.mode == WEATHER_MODE_APPLY
             and compensation is not None
@@ -1388,8 +1570,12 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             and compensation.executable_suggested is not None
             and not self.supply_readback_pending
             and not self.supply_readback_mismatch
+            and not self._startup_supply_hold
+            and (not rinnai or has_demand)
+            and (not starting or confirmed)
             and (
                 compensation.should_apply
+                or confirmed
                 or boiler_mode != HVAC_MODE_HEAT
                 or self.state_machine.state != FSM_HEATING
             )
@@ -1401,6 +1587,9 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         before_start = self.state_machine.snapshot() if boiler_mode != HVAC_MODE_HEAT else None
         decision = self.state_machine.evaluate(data, supply=supply)
         self.heat_decision = decision
+        if not self.state_machine.heat_requested:
+            self._rinnai_start = None
+            self._startup_supply_hold = None
 
         if caps is None:
             return
@@ -1464,6 +1653,28 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
 
         assert snapshot is not None
+        if self._rinnai_start:
+            # The FSM would request heat on every refresh until the mode changes.
+            # Retain ownership for a possible revoke, even after a missed echo.
+            if now >= self._rinnai_start.deadline:
+                self._start_failure = "锅炉开启确认超时 · 请核对采暖模式"
+                if self._start_failure != previous_failure:
+                    self._record_event(now, "heat_start_failed", self._start_failure)
+            self.heat_decision = replace(
+                decision,
+                state=self.heat_state,
+                decision=DECISION_NONE,
+                target_mode=None,
+                target_supply=None,
+            )
+            return
+
+        defer_supply = (
+            decision.decision == DECISION_REQUEST_HEAT
+            and boiler_mode == HVAC_MODE_OFF
+            and self.weather.mode == WEATHER_MODE_APPLY
+            and rinnai
+        )
         if (
             decision.decision == DECISION_REQUEST_HEAT
             and self.weather.mode == WEATHER_MODE_APPLY
@@ -1472,6 +1683,9 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             and compensation.executable_suggested is None
         ):
             self._start_failure = "无可用供水档位 · 本轮未启动采暖"
+        elif defer_supply:
+            self._start_failure = self._check_rinnai_start(snapshot)
+            decision = self.heat_decision = replace(decision, target_supply=None)
 
         if decision.target_supply is not None and self._supply_is_new(decision.target_supply):
             ok = await self.adapter.async_set_supply_temperature(
@@ -1489,6 +1703,9 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._supply_status = "供水温度下发失败"
                 if decision.decision == DECISION_REQUEST_HEAT:
                     self._start_failure = "水温校准失败 · 本轮未启动采暖"
+                elif confirmed:
+                    self._startup_supply_hold = "采暖已开 · 供水温度下发失败 · 请核对后手动设温"
+                    self._record_event(now, "supply_mismatch", self._startup_supply_hold)
 
         if (
             decision.target_mode is not None
@@ -1497,6 +1714,11 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ):
             ok = await self.adapter.async_set_hvac_mode(caps.entity_id, decision.target_mode)
             if ok:
+                if defer_supply:
+                    assert snapshot.temperature is not None
+                    self._rinnai_start = _RinnaiStart(snapshot.temperature, now + ECHO_TIMEOUT)
+                    self.heat_decision = replace(decision, state=FSM_PREPARE)
+                    self._supply_status = "等待锅炉确认开启后再调温"
                 self._record_event(
                     now, "heat_command", "已下发采暖请求", {"mode": decision.target_mode}
                 )
@@ -1897,6 +2119,8 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         changed = self._changed_sources(data.get("sources"))
         if "boiler" not in changed:
             self.state_machine.restore(data.get("heat_source"))
+        if "restart_heat_at" in data:
+            await self._async_consume_restart(data)
         if not changed.intersection({"boiler", "outdoor", "burner", "circuit"}):
             self.weather.restore(data.get("weather"))
         if not changed.intersection({"boiler", "burner", "circuit"}):
@@ -1919,6 +2143,31 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._restore_energy(data.get("energy"))
         _LOGGER.info("Restored ClimatePilot state for %d zones", len(stored_zones))
 
+    async def _async_consume_restart(self, data: dict[str, Any]) -> None:
+        """Accept a healthy handoff once. Boiler discovery can later be slower than KNX."""
+        at = data.pop("restart_heat_at")
+        await self.store.async_save(data)
+        # Store logs I/O failures without raising. Do not extend the exception on reload.
+        saved = await self.store.async_load()
+        if "restart_heat_at" in saved or saved.get("heat_source") != data.get("heat_source"):
+            _LOGGER.error("Could not consume restart marker, keeping normal fault protection")
+            return
+        sources = data.get("sources")
+        stats = data.get("stat_sources")
+        now = self._now().timestamp()
+        if (
+            type(at) in (int, float)
+            and now - RESTART_WINDOW <= at <= now
+            and self._can_keep_heat()
+            and self.heat_state == FSM_HEATING
+            and self.boiler_entity
+            and isinstance(sources, dict)
+            and sources.get("boiler") == self.boiler_entity
+            and isinstance(stats, dict)
+            and stats.get("bindings") == self.room_bindings()
+        ):
+            self._restart_waiting = dict.fromkeys(self.zones)
+
     def _async_schedule_save(self) -> None:
         if self._save_debouncer is not None:
             self._save_debouncer.async_schedule_call()
@@ -1939,7 +2188,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def _state_payload(self) -> dict[str, Any]:
         now = self._now()
-        return {
+        payload = {
             "zones": {zid: zone.to_dict() for zid, zone in self.zones.items()},
             "aux_load": self.aux_state.to_dict(),
             "zone_coordinator": self.zone_coordinator.snapshot(),
@@ -1956,6 +2205,9 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "energy": self.energy_monitor.snapshot_persist(),
             "control_mode": self.control_mode,
         }
+        if self._preserve_heat_at_shutdown():
+            payload["restart_heat_at"] = now.timestamp()
+        return payload
 
     # ------------------------------------------------------------------
     # Commands used by entities and services
@@ -2050,6 +2302,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.advisor_revision = uuid.uuid4().hex
         self.timeline.clear()
         previous_stats = self._stat_sources()
+        self._restart_waiting.clear()
         self.system_name = options.get(CONF_SYSTEM_NAME) or self.system_name
         self.name = self.system_name
         self.boiler_entity = options.get(CONF_BOILER_ENTITY)
@@ -2101,6 +2354,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.last_commanded_supply = self.last_commanded_supply_at = None
             self.supply_readback_mismatch = False
             self._supply_status = self._start_failure = None
+            self._rinnai_start = self._startup_supply_hold = None
 
         # Rebuild zones, carrying over the arbitration state of zones whose
         # thermostat did not change. ``previous`` must be a copy: ``_build_zones``
@@ -2181,6 +2435,8 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if caps is None or snapshot is None:
             _LOGGER.warning("No heat source configured; supply request ignored")
             return
+        if snapshot.state == HVAC_MODE_OFF and self._is_rinnai(caps.entity_id):
+            raise HomeAssistantError("林内锅炉采暖未开启 · 无法设置供水温度")
         if not self.heat_source_enabled or not self.state_machine.can_write_supply:
             _LOGGER.warning(
                 "Supply temperature write refused: control_mode=%s, grace_elapsed=%s, "
@@ -2215,6 +2471,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         previous = self.supply_temperature_reading()
         if await self.adapter.async_set_supply_temperature(caps.entity_id, target):
+            self._rinnai_start = None
             self._note_supply_write(now, previous, target)
             self._schedule_next_wakeup(now)
             self._supply_status = f"手动下发 {target:.1f}℃ · 等待回读"

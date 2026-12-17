@@ -81,6 +81,7 @@ class Access:
             and not rec.get("mixed")
             and self.allows(rec.get("source"))
             and (not rec.get("request_source") or self.allows(rec["request_source"]))
+            and (not rec.get("current_source") or self.allows(rec["current_source"]))
         )
 
     def all_rooms(self, row: Row) -> bool:
@@ -335,7 +336,18 @@ def _fact(room: Room, run: Run, raw: Row, ts: float, s: DailySummary) -> Row:
     advice = _ADVICE[room.status]
     if room.status in ("unknown", "pending"):
         if ts >= raw["until"]:
-            advice = "温控器读数已过期，请检查上报。"
+            advice = (
+                "房间观测已过期，请检查上报。"
+                if room.current_source
+                else "温控器读数已过期，请检查上报。"
+            )
+        elif (
+            room.current_source
+            and ts >= raw["current_until"]
+            and room.on
+            and room.target is not None
+        ):
+            advice = "室温读数已过期，请检查室温传感器上报。"
         elif raw.get("problem"):
             advice = raw["problem"]
     sustained = False
@@ -361,6 +373,7 @@ def _fact(room: Room, run: Run, raw: Row, ts: float, s: DailySummary) -> Row:
     return {
         "status": room.status,
         "current": room.current,
+        **({"current_source": room.current_source} if room.current_source else {}),
         "target": room.target,
         "on": room.on,
         "request": room.request,
@@ -547,7 +560,13 @@ def _diagnose(
             )
         )
     elif hot:
-        supported = [k for k in hot if s.runs[k].linked and not s.rooms[k].restricted]
+        supported = [
+            k
+            for k in hot
+            if s.runs[k].linked
+            and not s.rooms[k].restricted
+            and (not s.rooms[k].current_source or s.rooms[k].request is not None)
+        ]
         eligible = (
             history
             and can_advise

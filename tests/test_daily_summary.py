@@ -71,6 +71,50 @@ def test_independent_expiry_and_unavailable_target():
     assert s.coverage_since is None
 
 
+def test_knx_temperature_and_request_expire_on_their_own_boundaries():
+    s = ds.DailySummary(UTC)
+    f = frame(1)
+    minute = timedelta(minutes=1)
+    room = f["rooms"]["0"]
+    room.update(
+        current_source="sensor.room",
+        current_until=T + 15 * minute,
+        request_source="binary_sensor.valve",
+        request_until=T + 5 * minute,
+        until=None,
+    )
+    s.observe(T, f)
+    after_request = s.project(T + 5 * minute).rooms["0"]
+    assert after_request.request is None and after_request.status == "cold"
+    expired = s.project(T + 15 * minute).rooms["0"]
+    assert expired.current is None and expired.status == "unknown"
+    assert expired.on and expired.target == 21
+    room["current_until"] = T + 50 * minute
+    s.observe(T + 20 * minute, f)
+    view = s.project(T + 25 * minute)
+    row = view.days["2026-01-01"]["rooms"]["0"]
+    assert row["seconds"] == 1200 and row["unknown"] == 300
+    assert row["cold_on"] == 300 and row["cold_unknown"] == 900 and row["cold_off"] == 0
+    assert view.runs["0"].cold == (T + 20 * minute).timestamp()
+    assert view.runs["0"].calling is None
+
+
+def test_knx_held_state_survives_temperature_updates_but_not_an_observer_gap():
+    s = ds.DailySummary(UTC)
+    f = frame(1)
+    room = f["rooms"]["0"]
+    room.update(current_source="sensor.room", until=None, request_until=None)
+    for offset in (0, 25, 50):
+        at = T + timedelta(minutes=offset)
+        room["current_until"] = at + timedelta(minutes=30)
+        s.observe(at, f)
+    view = s.project(T + timedelta(hours=1))
+    assert view.rooms["0"].status == "cold" and view.rooms["0"].request is True
+    assert view.days["2026-01-01"]["rooms"]["0"]["cold_on"] == 3600
+    after_gap = s.project(at + timedelta(minutes=30)).rooms["0"]
+    assert after_gap.current is after_gap.target is after_gap.on is after_gap.request is None
+
+
 def test_contiguous_refresh_and_simultaneous_changes_keep_the_same_run():
     s = ds.DailySummary(UTC)
     f = frame()

@@ -29,6 +29,20 @@
 | T4 · REQ-1～5 | frontend/climatepilot-panel.js、tests/browser/check_panel.py | 加入总开关与各房开关，显示回读状态、开关影响、待确认与失败。沿用预检查的 `<ui-rules>`、`<reference>`、`<reuse>` | 桌面、手机、主题、键盘、权限、回读、断线、失败、滚动、草稿；前端无直接气候服务调用 | 页面不跳顶，操作不串房，未确认不显示成功 |
 | T5 · 全部 | manifest.json、CHANGELOG.md、docs/DASHBOARD.md、README.md | 说明首次全选、恢复范围、旧自动化冲突和实际设备限制 | 运行下列命令，复核存档与新旧入口 | 验证通过后记录交付边界，不自动提交或部署 |
 
+### T6 林内启动校温 · REQ-4
+
+- `<files>` coordinator.py、tests/test_coordinator_smoke.py、docs/DASHBOARD.md，必要时复用 climate_adapter.py 的能力读取。
+- `<action>` 按 T0 复核状态机归属、原水温保护和定时唤醒。测试先复现待机拒写，再按 §2.1 限定启动顺序、延迟确认和失败处理。
+- `<verify>` 定向运行 tests/test_coordinator_smoke.py、tests/test_heat_source.py、tests/test_heating_switches.py，再执行末节全量检查。覆盖 40→41℃、42→41℃、52→41℃ 先开后调、同温、旧温越界或缺失、开机失败与超时、延迟回读、人工改温、停暖、失联、设温失败及回读不符。对照普通锅炉、仅建议和观察模式。
+- `<done>` 设备回读 heat 前不写林内水温，确认后按需写一次。异常可见且可撤销，不影响原控制门槛。执行下方分层评审与漂移检查。
+
+### T7 正常重启保留自有采暖请求 · REQ-4
+
+- `<files>` coordinator.py、tests/test_coordinator_smoke.py、docs/DASHBOARD.md，复用 heat_source.py、store.py 和原有期限唤醒。
+- `<action>` 复核 §2.2 的停止事件和恢复路径。先复现重启退出、锅炉先上线和 KNX 分步回读，区分受控重启与真实失联。锁内保存一次性标记，启动时核对来源并限时恢复。高风险检查点为请求归属、到期唤醒、停暖优先及保存失败。
+- `<verify>` 定向运行 tests/test_coordinator_smoke.py、tests/test_heat_source.py、tests/test_heating_switches.py，再运行末节全量检查。对照普通停机、冷启动、运行中失联、恢复后再掉线、长期离线、丢失或过期标记、设备换绑、外部采暖和明确停暖。
+- `<done>` 正常重启不因临时下线写 off、不重放 heat、不产生虚假停机计时。原请求可撤销，失联恢复规则可验证。按下方产品、工程、界面及验证四层 Review 和漂移检查归档。现场部署另行安排。
+
 ## 分层 Review 与完成前漂移检查
 
 T1、T2 后复核请求归属、关闭时序、重启与部分失败。T3 后核对权限与并发。T4 后核对主题和操作反馈。逐条对照 REQ-1～5、设计、实现和测试，确认既有人工优先及控制保护保留。完成后归档。

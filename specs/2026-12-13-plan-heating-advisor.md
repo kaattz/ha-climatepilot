@@ -77,6 +77,22 @@
 - `<verify>` 桌面与手机复现两路待机、无关设备、累计时长、通用信号换选、旧绑定和同绑拦截。运行浏览器回归、Node 语法及 Ruff 检查。
 - `<done>` 对应回路可选，错路和无关项消失，草稿、确认、保存和后端校验保持原语义。
 
+### T8 房间长时间同值 · REQ-1、5、6
+
+- `<files>` advisor_runtime.py、frontend/climatepilot-panel.js、tests/test_advisor_runtime.py、tests/browser/check_panel.py、docs/DASHBOARD.md。
+- `<action>` 沿用 T0 与前端界面预检查。先重现三房过期，再给已授权报告附加上次观测，统一显示时间与过期标记。
+- `<ui-rules>` 见 docs/DASHBOARD.md 总览和助手。沿用原主题、单列与折叠区。`<reference>` frontend/climatepilot-panel.js 的 room 和 analysis。`<reuse>` 原房间行、磁贴、详情、分析和授权刷新。
+- `<verify>` 运行下方全量命令。覆盖有效、刚过期、重复巡检、部分缺值、写入中、离线、同值恢复和撤权；桌面和手机核对三房读数、标记和布局。
+- `<done>` 可见房间显示上次有效值，计划单列。旧值不延长有效时长，不确认请求，不改变原诊断与控制。按末节完成分层评审与漂移检查。
+
+### T9 KNX 独立采样 · REQ-1、2、4、5、6
+
+- `<files>` advisor_runtime.py、daily_summary.py、advisor.py、advisor_api.py、frontend/climatepilot-panel.js、对应 Python 测试、tests/browser/check_panel.py、docs/DASHBOARD.md。
+- `<action>` 沿用 T0 和前端预检查。按 §1.1 精确关联、只读监听、逐项取值，先验证各路过期和恢复，再核对换绑、权限和面板。
+- `<ui-rules>` 见 docs/DASHBOARD.md。沿用 T8 的 `<reference>` room、analysis 与 `<reuse>` 房间行、卡片和详情。曲线燃烧区与图例同步改为半透明红色。
+- `<verify>` 测试温控器长时间同值、仅室温刷新、请求未知、室温过期、写入中、离线、关闭、摄华氏、非 KNX 对照、旧档、换绑和撤权。执行末节命令，检查桌面与手机标注及曲线颜色。
+- `<done>` 可靠的实际设定与室温可独立判断温差，未知请求不冒充已确认，敏感数据按来源隔离。按末节分层评审和漂移检查。
+
 ## 基本验收场景
 
 | 编号与需求 | 输入或操作 | 预期结果 |
