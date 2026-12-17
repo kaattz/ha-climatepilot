@@ -219,9 +219,7 @@ class EnergyMonitor:
         self.base_c = DEFAULT_DEGREE_DAY_BASE_C if base is None else base
         self._outdoor_entity = outdoor_entity
         self._meter_entity: str | None = (
-            meter_entity.strip()
-            if isinstance(meter_entity, str) and meter_entity.strip()
-            else None
+            meter_entity.strip() if isinstance(meter_entity, str) and meter_entity.strip() else None
         )
         max_gap = _finite(max_gap_seconds)
         self._max_gap_seconds: float | None = (
@@ -403,8 +401,10 @@ class EnergyMonitor:
         # every consumer.
         gas_per_degree_day: float | None = None
         if (
-            gas_month is not None and degree_days_month > 0.0
-            and not self._month_reset and not self._month_misaligned
+            gas_month is not None
+            and degree_days_month > 0.0
+            and not self._month_reset
+            and not self._month_misaligned
         ):
             gas_per_degree_day = gas_month / degree_days_month
 
@@ -445,7 +445,9 @@ class EnergyMonitor:
         if period is None or now is None:
             return 0.0
         start = period.key if isinstance(period, _DayAccumulator) else date(*period.key, 1)
-        elapsed = (now - datetime.combine(start, datetime.min.time(), tzinfo=now.tzinfo)).total_seconds()
+        elapsed = (
+            now - datetime.combine(start, datetime.min.time(), tzinfo=now.tzinfo)
+        ).total_seconds()
         return min(1.0, period.covered_seconds / elapsed) if elapsed > 0 else 0.0
 
     def _persist_payload(self) -> dict[str, Any]:
@@ -524,10 +526,9 @@ class EnergyMonitor:
             except ValueError:
                 self._last_note = None
 
-        if (
-            (stored_base is not None and abs(stored_base - self.base_c) > 1e-6)
-            or payload.get("outdoor_entity", self._outdoor_entity) != self._outdoor_entity
-        ):
+        if (stored_base is not None and abs(stored_base - self.base_c) > 1e-6) or payload.get(
+            "outdoor_entity", self._outdoor_entity
+        ) != self._outdoor_entity:
             # Weather series changed. Keep gas totals, suppress the mixed-period ratio.
             self._month_misaligned = self._month is not None
             for day_acc in (self._day, self._prev_day):

@@ -659,7 +659,9 @@ def test_external_heat_disappearing_requires_prepare_before_own_request():
     assert result.state == FSM_PREPARE
     assert result.target_mode is None
     assert not fsm.heat_requested
-    result = fsm.evaluate(data(at + timedelta(seconds=FAST.valve_preopen_wait), active=1), supply=None)
+    result = fsm.evaluate(
+        data(at + timedelta(seconds=FAST.valve_preopen_wait), active=1), supply=None
+    )
     assert result.decision == DECISION_REQUEST_HEAT
     assert fsm.heat_requested
 
@@ -877,6 +879,7 @@ def test_demand_off_debounce_while_heating_reports_wait_seconds() -> None:
     assert holding.state == FSM_HEATING
     assert holding.decision != DECISION_REVOKE_HEAT
     assert holding.wait_seconds == pytest.approx(FAST.demand_off_debounce - 10)
+
 
 @pytest.mark.parametrize("missing", [caps(min_temp=None), caps(max_temp=None), caps(step=0)])
 def test_incomplete_capabilities_never_pass_a_supply_target(missing):

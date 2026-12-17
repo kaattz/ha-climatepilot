@@ -1168,7 +1168,9 @@ class ClimatePilotOptionsFlow(OptionsFlowWithReload):
         entry = self.config_entry
         failure = None
         stale = self._revision != entry.modified_at.isoformat()
-        if entry.state is not ConfigEntryState.NOT_LOADED and heating_busy(self.hass, entry.entry_id):
+        if entry.state is not ConfigEntryState.NOT_LOADED and heating_busy(
+            self.hass, entry.entry_id
+        ):
             failure = "busy"
         elif (
             stale
@@ -1394,7 +1396,9 @@ class ClimatePilotOptionsFlow(OptionsFlowWithReload):
             if not errors:
                 same_boiler = boiler == config.get(CONF_BOILER_ENTITY)
                 config[CONF_BOILER_ENTITY] = boiler
-                config[CONF_BURNER_CONFIRMED] = same_boiler and user_input.get(CONF_BURNER_CONFIRMED)
+                config[CONF_BURNER_CONFIRMED] = same_boiler and user_input.get(
+                    CONF_BURNER_CONFIRMED
+                )
                 for key in BOILER_SENSOR_KEYS:
                     config[key] = user_input.get(key) or None
                 config[CONF_OUTDOOR_TEMP_ENTITY] = outdoor

@@ -129,7 +129,9 @@ def binding_entities():
     values["sensor.rinnai_hot_water_burning_state"] = state("Standby")
     values["sensor.spare_flame"] = state("idle")
     values["sensor.rinnai_total_hot_water_burning_time"] = state(
-        "unknown", friendly_name="热水累计燃烧时长", unit_of_measurement="min",
+        "unknown",
+        friendly_name="热水累计燃烧时长",
+        unit_of_measurement="min",
         state_class="total_increasing",
     )
     values["sensor.burner_starts"] = state("12", friendly_name="采暖点火次数")
@@ -140,8 +142,11 @@ def binding_entities():
     values["sensor.other_gas_meter"] = state("12", unit_of_measurement="m³")
     for name, title in (("daily_gas_consumption", "每日用气量"), ("gas_month", "本月燃气")):
         values[f"sensor.{name}"] = state(
-            "12", friendly_name=title, device_class="gas",
-            unit_of_measurement="m³", state_class="total_increasing",
+            "12",
+            friendly_name=title,
+            device_class="gas",
+            unit_of_measurement="m³",
+            state_class="total_increasing",
         )
     values["weather.daily"] = state("cloudy", supported_features=3, friendly_name="逐日天气")
     values["weather.hourly"] = state("sunny", supported_features=2)
@@ -170,10 +175,14 @@ def history():
                 {
                     "lu": start.timestamp(),
                     "s": "360",
-                    "a": {"burning": stage == 0, "kind": "heating", "quality": "valid",
-                          "current_duration": 0,
-                          "heating_started_at": start.isoformat() if stage == 0 else None,
-                          "heating_valid_until": (start + timedelta(minutes=30)).isoformat()},
+                    "a": {
+                        "burning": stage == 0,
+                        "kind": "heating",
+                        "quality": "valid",
+                        "current_duration": 0,
+                        "heating_started_at": start.isoformat() if stage == 0 else None,
+                        "heating_valid_until": (start + timedelta(minutes=30)).isoformat(),
+                    },
                 }
             )
     return samples
@@ -293,7 +302,9 @@ def advisor_fixture(data):
         "overview": attrs.get("summary"),
         "timeline": attrs.get("recent_events", []),
         "switch_revision": controls.get("revision"),
-        "rooms": {}, "items": [], "days": [],
+        "rooms": {},
+        "items": [],
+        "days": [],
         "heating_since": (NOW - timedelta(days=2)).isoformat(),
     }
     for key, dev in data.get("devices", {}).items():
@@ -305,11 +316,16 @@ def advisor_fixture(data):
         value = float(target["state"])
         on = target["attributes"]["hvac_mode"] == "heat"
         request = states[f"binary_sensor.cp_{key}_heat_request"]["state"] == "on"
-        status = "off" if not on else "cold" if value-temp >= 1.5 else "ok"
+        status = "off" if not on else "cold" if value - temp >= 1.5 else "ok"
         result["rooms"][zid] = {
             "name": dev.get("name_by_user", dev["name"]),
-            "on": on, "current": temp, "target": value, "plan": value,
-            "request": request, "status": status, "legacy_comfort": True,
+            "on": on,
+            "current": temp,
+            "target": value,
+            "plan": value,
+            "request": request,
+            "status": status,
+            "legacy_comfort": True,
             "label": {"off": "已关闭", "ok": "已达标", "cold": "低于目标·暂无请求"}[status],
         }
     return result
@@ -400,45 +416,110 @@ def advisor_sample(data):
     report = advisor_fixture(data)
     report["overview"] = "观察模式"
     report["rooms"]["living_room"].update(
-        current=19, target=19, plan=22, request=False, status="ok", label="已达标",
-        advice="对照温控器设定", seconds=3600,
+        current=19,
+        target=19,
+        plan=22,
+        request=False,
+        status="ok",
+        label="已达标",
+        advice="对照温控器设定",
+        seconds=3600,
     )
     report["rooms"]["master_bedroom"].update(
-        current=19, target=21, request=False, status="cold", label="持续偏冷",
-        advice="检查温控器", seconds=3600,
+        current=19,
+        target=21,
+        request=False,
+        status="cold",
+        label="持续偏冷",
+        advice="检查温控器",
+        seconds=3600,
     )
-    report["combinations"] = {"stats": [
-        {"zone_ids": ["living_room", "master_bedroom"], "total_seconds": 1800, "count": 2,
-         "average_seconds": 900, "longest_seconds": 1200, "share": 1},
-        {"zone_ids": [], "total_seconds": 3600, "count": 1, "average_seconds": 3600,
-         "longest_seconds": 3600, "share": 0},
-    ]}
+    report["combinations"] = {
+        "stats": [
+            {
+                "zone_ids": ["living_room", "master_bedroom"],
+                "total_seconds": 1800,
+                "count": 2,
+                "average_seconds": 900,
+                "longest_seconds": 1200,
+                "share": 1,
+            },
+            {
+                "zone_ids": [],
+                "total_seconds": 3600,
+                "count": 1,
+                "average_seconds": 3600,
+                "longest_seconds": 3600,
+                "share": 0,
+            },
+        ]
+    }
     report["combination_coverage_complete"] = False
     report["items"] = [
-        {"category": "local_cold", "summary": "主卧温度偏低", "advice": "先检查主卧温控器",
-             "evidence": "连续 60 分钟", "reason": "主卧暂无请求", "rooms": ["master_bedroom"]},
+        {
+            "category": "local_cold",
+            "summary": "主卧温度偏低",
+            "advice": "先检查主卧温控器",
+            "evidence": "连续 60 分钟",
+            "reason": "主卧暂无请求",
+            "rooms": ["master_bedroom"],
+        },
     ]
     report["days"] = [
         {
             "date": (NOW - timedelta(days=i)).date().isoformat(),
-            "today": i == 0, "missing": i == 2, "reason": "缺少当日资料" if i == 2 else "",
+            "today": i == 0,
+            "missing": i == 2,
+            "reason": "缺少当日资料" if i == 2 else "",
             "rooms": {
-                "living_room": {"seconds": 3600, "percent": 100, "cold": 0, "hot": 0,
-                                "label": "达标"},
-                "master_bedroom": {"seconds": 3600, "percent": 0, "cold": 3600, "hot": 0,
-                                   "label": "当天新发" if i == 0 else "未达持续门槛"},
+                "living_room": {
+                    "seconds": 3600,
+                    "percent": 100,
+                    "cold": 0,
+                    "hot": 0,
+                    "label": "达标",
+                },
+                "master_bedroom": {
+                    "seconds": 3600,
+                    "percent": 0,
+                    "cold": 3600,
+                    "hot": 0,
+                    "label": "当天新发" if i == 0 else "未达持续门槛",
+                },
             },
-            "heating": 1200, "dhw": None, "heating_label": "", "dhw_label": "未绑定",
-            "gas": 1, "gas_unit": "m³", "gas_at": NOW.replace(hour=0, minute=2).isoformat(),
-            "outdoor": 1.3, "short": 0, "cycles": 0,
-        } for i in range(8)
+            "heating": 1200,
+            "dhw": None,
+            "heating_label": "",
+            "dhw_label": "未绑定",
+            "gas": 1,
+            "gas_unit": "m³",
+            "gas_at": NOW.replace(hour=0, minute=2).isoformat(),
+            "outdoor": 1.3,
+            "short": 0,
+            "cycles": 0,
+        }
+        for i in range(8)
     ]
     report["short"] = {
-        "week": {"start": "2026-12-05", "end": "2026-12-11", "days": 7,
-                 "short": 4, "cycles": 22, "excluded": 1, "reason": "中途故障"},
-        "month": {"start": "2026-11-12", "end": "2026-12-11", "days": 30, "excluded": 3,
-                  "single": {"short": 10, "cycles": 20}, "multi": {"short": 1, "cycles": 20},
-                  "reason": "门槛未标定", "groups": []},
+        "week": {
+            "start": "2026-12-05",
+            "end": "2026-12-11",
+            "days": 7,
+            "short": 4,
+            "cycles": 22,
+            "excluded": 1,
+            "reason": "中途故障",
+        },
+        "month": {
+            "start": "2026-11-12",
+            "end": "2026-12-11",
+            "days": 30,
+            "excluded": 3,
+            "single": {"short": 10, "cycles": 20},
+            "multi": {"short": 1, "cycles": 20},
+            "reason": "门槛未标定",
+            "groups": [],
+        },
     }
     return report
 
@@ -472,10 +553,29 @@ def check_advisor(page: Page, directory: Path | None, name: str) -> None:
     analysis.get_by_text("每日汇总", exact=True).click()
     analysis.get_by_text("近 24 小时请求组合", exact=True).click()
     expect(page.locator(".daily-row")).to_have_count(8)
-    for fact in ("主卧暂无请求", "连续 60 分钟", "2026-12-05", "4/22", "2026-11-12", "10/20",
-                 "1/20", "门槛未标定", "缺少当日资料", "当天新发", "未达持续门槛", "未绑定",
-                 "00:02", "1 m³", "未知", "客厅地暖、主卧地暖", "请求覆盖不足", "未记录到明确请求",
-                 "旧口径", "回路未核实", "90 秒"):
+    for fact in (
+        "主卧暂无请求",
+        "连续 60 分钟",
+        "2026-12-05",
+        "4/22",
+        "2026-11-12",
+        "10/20",
+        "1/20",
+        "门槛未标定",
+        "缺少当日资料",
+        "当天新发",
+        "未达持续门槛",
+        "未绑定",
+        "00:02",
+        "1 m³",
+        "未知",
+        "客厅地暖、主卧地暖",
+        "请求覆盖不足",
+        "未记录到明确请求",
+        "旧口径",
+        "回路未核实",
+        "90 秒",
+    ):
         expect(analysis).to_contain_text(fact)
     expect(analysis).not_to_contain_text("2 m³")
     check_layout(page)
@@ -508,10 +608,22 @@ def check_advisor(page: Page, directory: Path | None, name: str) -> None:
     panel.evaluate("p => p.refresh()")
     expect(page.locator(".chart")).to_contain_text("历史数据读取失败")
     expect(page.locator(".daily-row").first).to_be_visible()
-    report.update(error="助手暂不可用", switch_revision="failed",
-                  switch_error="未确认开关状态 · 主卧地暖", items=[])
-    c = {"entry_id": "test-entry", "phase": "error", "revision": "failed", "message": "请重试",
-             "total_count": 2, "restore_count": 2, "on": False, "retry_stop": True}
+    report.update(
+        error="助手暂不可用",
+        switch_revision="failed",
+        switch_error="未确认开关状态 · 主卧地暖",
+        items=[],
+    )
+    c = {
+        "entry_id": "test-entry",
+        "phase": "error",
+        "revision": "failed",
+        "message": "请重试",
+        "total_count": 2,
+        "restore_count": 2,
+        "on": False,
+        "retry_stop": True,
+    }
     states[HEATING]["attributes"]["heating_controls"] = c
     render(page, data, report)
     expect(page.locator("#heating-note")).to_contain_text("未确认开关状态 · 主卧地暖")
@@ -549,10 +661,16 @@ def check_advisor(page: Page, directory: Path | None, name: str) -> None:
         return set(field.locator("option").evaluate_all("options => options.map(o => o.value)"))
 
     assert choices(burner) == {
-        "", "sensor.burner", "sensor.rinnai_heating_burning_state", "sensor.spare_flame",
+        "",
+        "sensor.burner",
+        "sensor.rinnai_heating_burning_state",
+        "sensor.spare_flame",
     }
     assert choices(dhw) == {
-        "", "sensor.hotwater", "sensor.rinnai_hot_water_burning_state", "sensor.spare_flame",
+        "",
+        "sensor.hotwater",
+        "sensor.rinnai_hot_water_burning_state",
+        "sensor.spare_flame",
     }
     expect(dhw).to_have_value("")
     burner.select_option("sensor.spare_flame")
@@ -608,9 +726,17 @@ def check_burn_history(page: Page) -> None:
         return confirmed + timedelta(minutes=minutes)
 
     def row(minutes, **attrs):
-        return {"lu": at(minutes).timestamp(), "s": "360",
-                "a": {"burning": True, "kind": "heating", "quality": "valid",
-                      "current_duration": 0, **attrs}}
+        return {
+            "lu": at(minutes).timestamp(),
+            "s": "360",
+            "a": {
+                "burning": True,
+                "kind": "heating",
+                "quality": "valid",
+                "current_duration": 0,
+                **attrs,
+            },
+        }
 
     # Include the copied row, old rows without evidence and a stale observation.
     rows = [
@@ -620,7 +746,9 @@ def check_burn_history(page: Page) -> None:
         row(4, heating_started_at=at(4).isoformat()),
         row(5, heating_started_at=at(4).isoformat(), heating_valid_until=at(5).isoformat()),
     ]
-    page.evaluate("([id, rows]) => { samples[id] = rows; window.historyError = false }", [BURN, rows])
+    page.evaluate(
+        "([id, rows]) => { samples[id] = rows; window.historyError = false }", [BURN, rows]
+    )
     render(page, data, report)
     panel.evaluate("p => p.refresh()")
     expect(chart.locator('path[fill="none"]')).to_have_count(2)
@@ -631,19 +759,30 @@ def check_burn_history(page: Page) -> None:
     panel.evaluate("p => p.refresh()")
     band = chart.locator("rect")
     expect(band).to_have_count(1)
-    minutes = band.evaluate("r => 1440 * r.width.baseVal.value / (r.ownerSVGElement.viewBox.baseVal.width - 70)")
+    minutes = band.evaluate(
+        "r => 1440 * r.width.baseVal.value / (r.ownerSVGElement.viewBox.baseVal.width - 70)"
+    )
     assert abs(minutes - 30) < 0.01, minutes
 
 
 def check_switch_access(page: Page) -> None:
     """A command response cannot reauthorize names after the next successful read."""
     data = fixture()
-    controls = {"entry_id": "pilot", "phase": "idle", "revision": "on", "message": "",
-                "total_count": 2, "restore_count": 2, "on": True}
+    controls = {
+        "entry_id": "pilot",
+        "phase": "idle",
+        "revision": "on",
+        "message": "",
+        "total_count": 2,
+        "restore_count": 2,
+        "on": True,
+    }
     data["states"][HEATING]["attributes"]["heating_controls"] = controls
     render(page, data)
     page.locator("#whole").click()
-    controls.update(phase="error", revision="failed", message="开关下发失败 · 请重试", retry_stop=True)
+    controls.update(
+        phase="error", revision="failed", message="开关下发失败 · 请重试", retry_stop=True
+    )
     detail = "开关下发失败 · 主卧地暖"
     report = advisor_fixture(data)
     report["switch_error"] = detail
@@ -752,12 +891,20 @@ def check_heating_reminder(page: Page) -> None:
     system = "climate.cp_system_thermostat"
     states[system] = state("off", current_temperature=16.7)
     controls = {
-        "phase": "idle", "on": False, "entry_id": "pilot", "revision": "1",
-        "message": "", "total_count": 2, "restore_count": 2,
+        "phase": "idle",
+        "on": False,
+        "entry_id": "pilot",
+        "revision": "1",
+        "message": "",
+        "total_count": 2,
+        "restore_count": 2,
     }
     reminder = {
-        "status": "suggest", "tomorrow": "2026-12-13", "day_after": "2026-12-14",
-        "tomorrow_high": 10, "day_after_high": 12,
+        "status": "suggest",
+        "tomorrow": "2026-12-13",
+        "day_after": "2026-12-14",
+        "tomorrow_high": 10,
+        "day_after_high": 12,
     }
     states[HEATING] = state("paused", heating_controls=controls, heating_reminder=reminder)
     for key in ("living_room", "master_bedroom"):
@@ -860,7 +1007,8 @@ def check_hardening(page: Page) -> None:
     )
     supply = states[SUPPLY]["attributes"]
     supply.update(
-        executable_suggested=40.5, supply_readback_mismatch=True,
+        executable_suggested=40.5,
+        supply_readback_mismatch=True,
         feedback_blocked_reason="等待采暖燃烧确认",
     )
     render(page, data)
@@ -872,8 +1020,14 @@ def check_hardening(page: Page) -> None:
     expect(page.locator(".supply")).to_contain_text("回读未确认")
     analysis = page.locator("details.card")
     analysis.locator(":scope > summary").click()
-    for value in ("25.0% · 360 分钟", "暂无样本", "旧口径", "78.0%", "本月表计重置",
-                  "等待采暖燃烧确认"):
+    for value in (
+        "25.0% · 360 分钟",
+        "暂无样本",
+        "旧口径",
+        "78.0%",
+        "本月表计重置",
+        "等待采暖燃烧确认",
+    ):
         expect(analysis).to_contain_text(value)
     expect(analysis).not_to_contain_text("检测到短循环")
     check_layout(page)
@@ -882,8 +1036,9 @@ def check_hardening(page: Page) -> None:
     render(page, data)
     expect(analysis).to_contain_text("可能包含生活热水")
     expect(analysis).not_to_contain_text("检测到短循环")
-    supply.update(executable_suggested=None, supply_readback_mismatch=False,
-                  supply_readback_pending=True)
+    supply.update(
+        executable_suggested=None, supply_readback_mismatch=False, supply_readback_pending=True
+    )
     month["attributes"]["month_reset"] = False
     bedroom.update(state("underheating", reason_codes=[]))
     cycling["attributes"].update(quality="unknown", includes_dhw=False)
@@ -1145,13 +1300,18 @@ def check_heating_switches(page: Page, directory: Path | None, name: str) -> Non
     save_preview(page, directory, f"switches-{name}")
     living.press("Enter")
     assert page.evaluate("heatingRequests.at(-1)") == {
-        **payload, "revision": "on-2", "zone_id": "living", "on": False
+        **payload,
+        "revision": "on-2",
+        "zone_id": "living",
+        "on": False,
     }
     page.evaluate("failHeating({message:'配置已变更'})")
     expect(status).to_contain_text("配置已变更")
     expect(master).to_be_enabled()
     living.press("Enter")
-    page.evaluate("failHeating({code:'heating_failed',message:'climate.master 不可用或不支持采暖开关'})")
+    page.evaluate(
+        "failHeating({code:'heating_failed',message:'climate.master 不可用或不支持采暖开关'})"
+    )
     expect(status).to_contain_text("设备不可用或不支持采暖开关")
     expect(status).not_to_contain_text("climate.master")
     living.press("Enter")
@@ -1162,9 +1322,7 @@ def check_heating_switches(page: Page, directory: Path | None, name: str) -> Non
     page.evaluate("failHeating({code:'heating_failed',message:'启动保护中 · 请稍后重试'})")
     expect(status).to_contain_text("启动保护中")
     master.press("Space")
-    assert page.evaluate("heatingRequests.at(-1)") == {
-        **payload, "revision": "on-2", "on": False
-    }
+    assert page.evaluate("heatingRequests.at(-1)") == {**payload, "revision": "on-2", "on": False}
     controls.update(phase="overrun", revision="stop", message="等待水泵余转")
     render(page, data)
     page.evaluate("result => finishHeating(result)", controls)
@@ -1178,7 +1336,9 @@ def check_heating_switches(page: Page, directory: Path | None, name: str) -> Non
     render(page, data)
     page.get_by_role("button", name="重试关闭全屋").click()
     assert page.evaluate("heatingRequests.at(-1)") == {
-        **payload, "revision": "failure", "on": False
+        **payload,
+        "revision": "failure",
+        "on": False,
     }
     page.evaluate("result => finishHeating(result)", controls)
     controls.update(retry_stop=False)
@@ -1200,9 +1360,7 @@ def check_heating_switches(page: Page, directory: Path | None, name: str) -> Non
     expect(field).to_have_value("76")
     confirm_click(page, "#back", accept=True)
     confirm_click(page, "header [role=switch]", accept=True)
-    assert page.evaluate("heatingRequests.at(-1)") == {
-        **payload, "revision": "off-3", "on": True
-    }
+    assert page.evaluate("heatingRequests.at(-1)") == {**payload, "revision": "off-3", "on": True}
     render(page, {**data, "user": {"is_admin": False}})
     page.evaluate("failHeating({message:'拒绝操作'})")
     expect(status).to_be_hidden()
@@ -1241,10 +1399,16 @@ def check_reminder_clock(page: Page) -> None:
     """An open panel should retire yesterday's forecast even without a state event."""
     data = fixture()
     data["config"] = {"time_zone": "Asia/Shanghai"}
-    data["states"][HEATING] = state("paused", heating_reminder={
-        "status": "suggest", "tomorrow": "2026-12-13", "day_after": "2026-12-14",
-        "tomorrow_high": 10, "day_after_high": 12,
-    })
+    data["states"][HEATING] = state(
+        "paused",
+        heating_reminder={
+            "status": "suggest",
+            "tomorrow": "2026-12-13",
+            "day_after": "2026-12-14",
+            "tomorrow_high": 10,
+            "day_after_high": 12,
+        },
+    )
     render(page, data)
     card = page.locator(".heating-reminder")
     expect(card).to_contain_text("建议今天开地暖")
@@ -1268,7 +1432,8 @@ def check_theme(page: Page, directory: Path | None) -> None:
         check_layout(page)
 
     def set_dark(enabled):
-        panel.evaluate("""(el, dark) => {
+        panel.evaluate(
+            """(el, dark) => {
             document.documentElement.style.cssText = dark ? `
                 --primary-background-color: #222730;
                 --card-background-color: #2c323c;
@@ -1276,7 +1441,9 @@ def check_theme(page: Page, directory: Path | None) -> None:
                 --secondary-text-color: #bac3ce;
                 --divider-color: #424b59;` : "";
             el.hass = {...el.ha, themes: {darkMode: dark}};
-        }""", enabled)
+        }""",
+            enabled,
+        )
 
     check_height()
     expect(panel).to_have_css("background-color", "rgb(244, 246, 249)")
@@ -1431,6 +1598,7 @@ def check_compact(page: Page, directory: Path | None) -> None:
 
 def check_guidance(page: Page, directory: Path | None, name: str) -> None:
     """Exercise draft-only changes, including resets with unrelated edits."""
+
     def field(key):
         return page.locator(f'.settings [name="{key}"]').first
 
@@ -1463,8 +1631,11 @@ def check_guidance(page: Page, directory: Path | None, name: str) -> None:
     if name == "mobile":
         expect(page.locator(".range")).to_have_css("font-size", "13px")
         expect(page.locator(".range .hint")).to_have_css("font-size", "12px")
-    for key, value in (("probe_stale_seconds", "15"), ("probe_frozen_seconds", "60"),
-                       ("delta_t_window_seconds", "60")):
+    for key, value in (
+        ("probe_stale_seconds", "15"),
+        ("probe_frozen_seconds", "60"),
+        ("delta_t_window_seconds", "60"),
+    ):
         expect(field(key)).to_have_value(value)
     save_preview(page, directory, f"probes-{name}")
     field("probe_stale_seconds").fill("2.5")
@@ -1512,8 +1683,12 @@ def check_guidance(page: Page, directory: Path | None, name: str) -> None:
     field("outdoor_stop").fill("10")
     field("supply_design").fill("39")
     expect(chart).to_contain_text("不能低于")
-    for key, value in (("supply_design", "40.5"), ("supply_eco", "40.5"),
-                       ("supply_min", "40.2"), ("supply_max", "40.8")):
+    for key, value in (
+        ("supply_design", "40.5"),
+        ("supply_eco", "40.5"),
+        ("supply_min", "40.2"),
+        ("supply_max", "40.8"),
+    ):
         field(key).fill(value)
     expect(chart).to_contain_text("没有锅炉可用档位")
     field("supply_max").fill("48")
@@ -1555,7 +1730,9 @@ def check_guidance(page: Page, directory: Path | None, name: str) -> None:
     expect(field("degree_day_base_c")).to_have_value("15.5")
     expect(field("gas_meter_entity")).to_have_value("sensor.gas_meter")
     assert set(field("gas_meter_entity").evaluate("s => [...s.options].map(o => o.value)")) == {
-        "", "sensor.gas_meter", "sensor.other_gas_meter",
+        "",
+        "sensor.gas_meter",
+        "sensor.other_gas_meter",
     }
     section("zones")
     expect(hints).to_have_attribute("aria-checked", "true")
@@ -1815,7 +1992,9 @@ def check_settings(page: Page, directory: Path | None, name: str) -> None:
     assert page.evaluate("settingsRequests.at(-1).settings.verified_boiler_entity") == (
         "climate.living_room"
     )
-    assert "heating_reminder_weather_entity" not in page.evaluate("settingsRequests.at(-1).settings")
+    assert "heating_reminder_weather_entity" not in page.evaluate(
+        "settingsRequests.at(-1).settings"
+    )
     confirm_click(page, "#back", accept=True)
     expect(settings).to_be_hidden()
     page.locator("#settings").click()
@@ -1862,8 +2041,11 @@ def main() -> None:
             assert not errors, errors
             page.close()
             print(f"OK: {name} ({width}x{height})")
-            page = browser.new_page(viewport={"width": width, "height": height},
-                                    timezone_id="Asia/Shanghai", has_touch=name == "mobile")
+            page = browser.new_page(
+                viewport={"width": width, "height": height},
+                timezone_id="Asia/Shanghai",
+                has_touch=name == "mobile",
+            )
             page.on("pageerror", lambda error, errors=errors: errors.append(str(error)))
             mount(page)
             check_advisor(page, args.preview_dir, name)

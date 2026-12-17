@@ -495,9 +495,7 @@ async def test_changing_base_c_or_meter_on_reload_isolates_old_state(hass) -> No
     # 2) Switch to a different meter whose cumulative total is much higher.
     other_gas = "sensor.replacement_gas_meter"
     hass.states.async_set(other_gas, "5000.0")
-    swapped = build(
-        hass, **{CONF_GAS_METER_ENTITY: other_gas, CONF_DEGREE_DAY_BASE_C: 15.5}
-    )
+    swapped = build(hass, **{CONF_GAS_METER_ENTITY: other_gas, CONF_DEGREE_DAY_BASE_C: 15.5})
     with patch.object(swapped.store, "async_load", AsyncMock(return_value=saved)):
         await swapped._async_restore_state()
     swapped.note_energy(T0 + timedelta(hours=1, minutes=15))
@@ -512,12 +510,13 @@ def test_frequent_events_never_refresh_stale_outdoor_readings(hass):
     c = with_meter(hass)
     hass.states.get(c.outdoor_entity).last_updated = T0 - timedelta(hours=3)
     for i in range(25):
-        c.note_energy(T0 + timedelta(minutes=5*i))
+        c.note_energy(T0 + timedelta(minutes=5 * i))
     snap = c.energy_monitor.snapshot(T0 + timedelta(hours=2))
     assert snap["degree_days_today"] == snap["coverage_today"] == 0
     assert snap["coverage_this_month"] == 0
     assert not snap["month_degree_days_trusted"]
     assert snap["gas_per_degree_day"] is None
+
 
 @pytest.mark.parametrize("live_reload", [False, True])
 async def test_new_observation_sources_keep_gas_but_not_old_weather_and_burns(hass, live_reload):
@@ -554,6 +553,7 @@ async def test_new_observation_sources_keep_gas_but_not_old_weather_and_burns(ha
     assert snap["degree_days_today"] == 0
     assert snap["month_misaligned"]
     assert snap["gas_per_degree_day"] is None
+
 
 async def test_version_one_payload_survives_legacy_fields_round_trip(hass):
     from unittest.mock import AsyncMock, patch

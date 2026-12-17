@@ -407,9 +407,7 @@ class DailySummary:
         """A room event can spoil grouping. A burner event can also spoil totals."""
         source = frame.get("event_source")
         heat = Circuit.read(_sample(frame, ts, self.max_gap)["heating"], ts, CIRCUIT_HEATING)
-        burner = (
-            source == heat.source if source else heat.state in ("unknown", "fault", "conflict")
-        )
+        burner = source == heat.source if source else heat.state in ("unknown", "fault", "conflict")
         day = self._local(ts).date().isoformat()
         for key, row in self._days.items():
             # A cycle crossing midnight is counted on its end date.

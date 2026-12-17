@@ -524,7 +524,11 @@ class BurnerStats:
     # Internals
     # ------------------------------------------------------------------
     def _expire_unknown_burn(self, now: datetime) -> None:
-        if self._burning and self._unknown_since and now - self._unknown_since >= timedelta(minutes=15):
+        if (
+            self._burning
+            and self._unknown_since
+            and now - self._unknown_since >= timedelta(minutes=15)
+        ):
             self._burning = False
             self._kind = None
             self._burn_start = None

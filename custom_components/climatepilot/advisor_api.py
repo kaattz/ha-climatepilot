@@ -105,7 +105,10 @@ def _project(co: ClimatePilotCoordinator, user: Any) -> dict[str, Any]:
             if category == "burner":
                 start = event.get("heating_started_at")
                 named = bool(
-                    result["heating_since"] and advisor and start and event.get("kind") == "heating"
+                    result["heating_since"]
+                    and advisor
+                    and start
+                    and event.get("kind") == "heating"
                     and datetime.fromisoformat(start) >= advisor.since
                 )
             result["timeline"].append(dict(event) if named else co.public_event(event))
@@ -136,8 +139,10 @@ def _project(co: ClimatePilotCoordinator, user: Any) -> dict[str, Any]:
     for key in visible:
         slot = co.zone_schedule(key).active_slot(now)
         result["rooms"].setdefault(key, {}).update(
-            name=co.zones[key].name or key, plan=slot.setpoint if slot is not None else None,
-            legacy_comfort=sensor_readable(f"{key}_comfort_verdict") and co.comfort_source_trusted(key),
+            name=co.zones[key].name or key,
+            plan=slot.setpoint if slot is not None else None,
+            legacy_comfort=sensor_readable(f"{key}_comfort_verdict")
+            and co.comfort_source_trusted(key),
         )
     return result
 

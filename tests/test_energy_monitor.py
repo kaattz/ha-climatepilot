@@ -573,7 +573,9 @@ def test_long_outage_within_same_day_is_not_counted_as_full_coverage() -> None:
     """A 6-hour power cut must lower coverage rather than fabricating weather."""
     monitor = EnergyMonitor(base_c=BASE)
     for step in range(9):  # 00:00 .. 02:00 every 15 min
-        monitor.note(at(2026, 1, 1, 0) + timedelta(minutes=15 * step), outdoor_temp=5.0, gas_total=100.0)
+        monitor.note(
+            at(2026, 1, 1, 0) + timedelta(minutes=15 * step), outdoor_temp=5.0, gas_total=100.0
+        )
     # 6-hour outage: 02:00 -> 08:00.
     monitor.note(at(2026, 1, 1, 8, 0), outdoor_temp=5.0, gas_total=100.0)
     monitor.note(at(2026, 1, 1, 8, 15), outdoor_temp=5.0, gas_total=100.0)
@@ -630,12 +632,12 @@ def test_monthly_coverage_and_reset_are_scoped_and_persisted():
     monitor = EnergyMonitor(base_c=BASE)
     midnight = at(2026, 1, 15, 0, 0)
     for i in range(5):
-        monitor.note(midnight + timedelta(minutes=15*i), outdoor_temp=5, gas_total=100+i)
+        monitor.note(midnight + timedelta(minutes=15 * i), outdoor_temp=5, gas_total=100 + i)
     now = midnight + timedelta(hours=1)
     snap = monitor.snapshot(now)
     assert snap["degree_days_trusted"]
     assert not snap["month_degree_days_trusted"]
-    assert snap["coverage_this_month"] == pytest.approx(1/337, abs=0.001)
+    assert snap["coverage_this_month"] == pytest.approx(1 / 337, abs=0.001)
     monitor.note(now + timedelta(minutes=15), outdoor_temp=5, gas_total=1)
     clone = EnergyMonitor(base_c=BASE)
     clone.restore(monitor.snapshot_persist())

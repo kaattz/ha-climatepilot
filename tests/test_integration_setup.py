@@ -1074,8 +1074,11 @@ async def test_dashboard_markdown_renders_missing_and_live_values(hass):
     assert "event-10" not in live and all(str(n) in live for n in range(101, 107))
     detail = next(card for card in cards if card.get("title") == "组合汇总")
     assert {row["attribute"] for row in detail["entities"]} == {
-        "dominant_share", "has_dominant_mode", "current_key",
-        "total_demand_minutes", "dominant_threshold",
+        "dominant_share",
+        "has_dominant_mode",
+        "current_key",
+        "total_demand_minutes",
+        "dominant_threshold",
     }
     assert {
         row["entity"] for row in detail["entities"] if row["attribute"] != "dominant_threshold"

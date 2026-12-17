@@ -66,7 +66,9 @@ SYNC_UNCERTAIN = "uncertain"
 def zone_request(zone: ZoneState) -> bool | None:
     """Share one three-state demand signal across control, diagnostics and HA."""
     if zone.feedback_quality != FEEDBACK_VALID or zone.hvac_mode in (
-        None, STATE_UNAVAILABLE, STATE_UNKNOWN
+        None,
+        STATE_UNAVAILABLE,
+        STATE_UNKNOWN,
     ):
         return None
     if zone.hvac_mode == HVAC_MODE_OFF:
@@ -137,8 +139,10 @@ class ZoneCoordinator:
 
         Returns what the readback was, so the coordinator can log or count it.
         """
-        if snapshot is None or not snapshot.exists or snapshot.state in (
-            STATE_UNAVAILABLE, STATE_UNKNOWN, None
+        if (
+            snapshot is None
+            or not snapshot.exists
+            or snapshot.state in (STATE_UNAVAILABLE, STATE_UNKNOWN, None)
         ):
             # Unknown is *not* "no demand" and must never become a written
             # value (design doc 6.1 / 11).
@@ -153,7 +157,9 @@ class ZoneCoordinator:
             )
 
         zone.hvac_mode = snapshot.state
-        zone.hvac_action = HVAC_ACTION_OFF if snapshot.state == HVAC_MODE_OFF else snapshot.hvac_action
+        zone.hvac_action = (
+            HVAC_ACTION_OFF if snapshot.state == HVAC_MODE_OFF else snapshot.hvac_action
+        )
         zone.feedback_quality = (
             FEEDBACK_UNCERTAIN
             if zone.hvac_action in (None, STATE_UNKNOWN, STATE_UNAVAILABLE)

@@ -557,11 +557,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._revoke_failures and self.state_machine.heat_requested:
             return "撤销采暖请求失败 · 尚未确认停止"
         active = [z.name or z.zone_id for z in self.zones.values() if self._zone_demands_heat(z)]
-        unknown = [
-            z.name or z.zone_id
-            for z in self.zones.values()
-            if zone_request(z) is None
-        ]
+        unknown = [z.name or z.zone_id for z in self.zones.values() if zone_request(z) is None]
         if public:
             active = [f"{len(active)} 个房间"] if active else []
             unknown = [f"{len(unknown)} 个房间"] if unknown else []
@@ -603,7 +599,11 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Keep shared event text independent of every room and its setpoint."""
         category = event["category"]
         if category in {
-            "control_mode", "heat_command", "heat_start_failed", "supply", "supply_mismatch"
+            "control_mode",
+            "heat_command",
+            "heat_start_failed",
+            "supply",
+            "supply_mismatch",
         }:
             return dict(event)
         summary = {
@@ -1250,7 +1250,8 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not burning:
             ended = burner.get("last_ended_at")
             if (
-                burner.get("burning") or burner.get("last_duration_kind") != KIND_HEATING
+                burner.get("burning")
+                or burner.get("last_duration_kind") != KIND_HEATING
                 or not ended
                 or not 0 <= (now - datetime.fromisoformat(ended)).total_seconds() <= 1800
             ):
@@ -1261,8 +1262,10 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for key, verdict in self.comfort.items():
             zone = self.zones.get(key)
             if (
-                zone is None or zone.hvac_mode != HVAC_MODE_HEAT
-                or zone.mode != ZONE_MODE_AUTO or zone.aux_load_enabled
+                zone is None
+                or zone.hvac_mode != HVAC_MODE_HEAT
+                or zone.mode != ZONE_MODE_AUTO
+                or zone.aux_load_enabled
                 or zone.feedback_quality != FEEDBACK_VALID
                 or (zone.manual_override and zone.manual_override.is_active(now))
             ):
@@ -1276,8 +1279,10 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if verdict.verdict == COMFORT_UNDERHEATING:
                     under += 1
             if (
-                verdict.verdict == COMFORT_OVERHEATING and verdict.advice == ADVICE_LOWER_SUPPLY
-                and verdict.last_demand_at is not None and hour_ago <= verdict.last_demand_at <= now
+                verdict.verdict == COMFORT_OVERHEATING
+                and verdict.advice == ADVICE_LOWER_SUPPLY
+                and verdict.last_demand_at is not None
+                and hour_ago <= verdict.last_demand_at <= now
             ):
                 over += 1
         if not active and not over:
@@ -1300,8 +1305,10 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             device_max=caps.max_temp if caps else None,
             device_step=caps.target_step if caps else None,
         )
-        if caps and self.compensation.quality == FEEDBACK_VALID and (
-            self.compensation.executable_suggested is None
+        if (
+            caps
+            and self.compensation.quality == FEEDBACK_VALID
+            and (self.compensation.executable_suggested is None)
         ):
             if "invalid_curve" in self.compensation.reason_codes:
                 self._supply_status = "曲线方向错误 · 请检查冷暖供水"
@@ -1795,7 +1802,9 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if duration is not None:
                     summary += f" · 燃烧 {duration:.0f} 秒"
                 self._record_event(
-                    now, "burner", summary,
+                    now,
+                    "burner",
+                    summary,
                     {"burning": burning, "kind": kind, "duration": duration, **evidence},
                 )
             self._previous_burning = burning
@@ -2183,15 +2192,21 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             return
         if (
-            not snapshot.exists or snapshot.state in (STATE_UNAVAILABLE, STATE_UNKNOWN)
-            or caps.min_temp is None or caps.max_temp is None or caps.target_step <= 0
+            not snapshot.exists
+            or snapshot.state in (STATE_UNAVAILABLE, STATE_UNKNOWN)
+            or caps.min_temp is None
+            or caps.max_temp is None
+            or caps.target_step <= 0
         ):
             _LOGGER.warning("Supply write refused: incomplete device capabilities")
             return
         curve = self.weather.curve
         target = snap_supply(
-            temperature, max(curve.supply_min, caps.min_temp), min(curve.supply_max, caps.max_temp),
-            caps.target_step, origin=caps.min_temp,
+            temperature,
+            max(curve.supply_min, caps.min_temp),
+            min(curve.supply_max, caps.max_temp),
+            caps.target_step,
+            origin=caps.min_temp,
         )
         if target is None:
             _LOGGER.warning("Supply write refused: no legal setpoint")

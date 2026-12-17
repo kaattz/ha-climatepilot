@@ -952,9 +952,7 @@ async def test_decisions_are_bounded_and_identical_heartbeats_are_quiet(hass):
         c._record_event(T0, "test", str(i))
     assert len(c.timeline) == 30 and "timeline" not in c._state_payload()
     attrs = HeatingStateSensor(c).extra_state_attributes
-    assert [event["summary"] for event in list(c.timeline)[-15:]] == [
-        str(i) for i in range(18, 33)
-    ]
+    assert [event["summary"] for event in list(c.timeline)[-15:]] == [str(i) for i in range(18, 33)]
     assert attrs["recent_events"] == list(reversed(c.public_timeline))[:15]
     thermostat = ClimatePilotSystemThermostat(c).extra_state_attributes
     assert attrs["summary"] == thermostat["summary"] == c.public_heat_summary
@@ -1120,12 +1118,18 @@ async def test_heating_reminder_keeps_control_sequence_with_slow_forecast(hass):
         lock_states.append(co.cycle_lock.locked())
         loading.set()
         await release.wait()
-        return {weather: {"forecast": [
-            {"datetime": "2026-10-08", "temperature": 7},
-            {"datetime": "2026-10-09", "temperature": 10},
-        ]}}
+        return {
+            weather: {
+                "forecast": [
+                    {"datetime": "2026-10-08", "temperature": 7},
+                    {"datetime": "2026-10-09", "temperature": 10},
+                ]
+            }
+        }
 
-    hass.services.async_register("weather", "get_forecasts", forecast, supports_response=SupportsResponse.ONLY)
+    hass.services.async_register(
+        "weather", "get_forecasts", forecast, supports_response=SupportsResponse.ONLY
+    )
     sequences = []
     for source in (None, weather):
         co = verified_controller(hass, **{CONF_HEATING_REMINDER_WEATHER_ENTITY: source})
@@ -1254,7 +1258,9 @@ async def test_feedback_frozen_without_control_and_credible_heat(hass, mode, wea
 
     c = verified_controller(hass, control_mode=mode, weather_mode=weather)
     set_state(hass, BURNER, state)
-    hot = SimpleNamespace(verdict="overheating", advice="lower_supply_temperature", last_demand_at=T0)
+    hot = SimpleNamespace(
+        verdict="overheating", advice="lower_supply_temperature", last_demand_at=T0
+    )
     with patch.object(c.comfort_analyser, "verdicts", return_value={"living_room": hot}):
         for hour in range(7):
             at = T0 + timedelta(hours=hour)
@@ -1263,6 +1269,7 @@ async def test_feedback_frozen_without_control_and_credible_heat(hass, mode, wea
             await run_cycle(c, at)
             assert c.compensation.feedback_trim == 0
             assert c.feedback_blocked_reason
+
 
 async def test_mismatch_allows_revoke_of_owned_request(hass):
     c = verified_controller(hass)
@@ -1288,7 +1295,9 @@ async def test_recent_schedule_reduction_does_not_lower_supply(hass):
         room["schedule"]["slots"].append({"at": "18:45:00", "setpoint": 19, "days": []})
     c = verified_controller(hass, zones=zones)
     set_state(hass, BURNER, "Burning")
-    hot = SimpleNamespace(verdict="overheating", advice="lower_supply_temperature", last_demand_at=T0)
+    hot = SimpleNamespace(
+        verdict="overheating", advice="lower_supply_temperature", last_demand_at=T0
+    )
     with patch.object(c.comfort_analyser, "verdicts", return_value={"living_room": hot}):
         await run_cycle(c)
     assert c.compensation.feedback_trim == 0

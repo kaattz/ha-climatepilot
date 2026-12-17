@@ -49,7 +49,9 @@ def heating_busy(hass: HomeAssistant, entry_id: str) -> bool:
         return True
     coordinator = hass.data.get(DOMAIN, {}).get(entry_id)
     return coordinator is not None and coordinator.heating_controls["phase"] in {
-        "starting", "stopping", "overrun"
+        "starting",
+        "stopping",
+        "overrun",
     }
 
 

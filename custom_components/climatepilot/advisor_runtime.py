@@ -380,7 +380,8 @@ class AdvisorRuntime:
             "control": _signature(
                 co.boiler_entity,
                 (caps.min_temp, caps.max_temp, caps.target_step, caps.semantics_verified)
-                if caps else None,
+                if caps
+                else None,
                 co.control_mode,
                 co.weather.mode,
                 co.weather.curve.to_dict(),

@@ -3439,6 +3439,7 @@ class TestServicesWithRealRegistry:
         finally:
             package.ClimatePilotCoordinator = original
 
+
 def test_supply_number_offers_only_executable_steps():
     caps = SimpleNamespace(min_temp=39.5, max_temp=76, target_step=1)
     result = FakeCompensation(suggested=42.2)
