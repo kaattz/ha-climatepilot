@@ -280,10 +280,6 @@ class _ComfortBinarySensor(ClimatePilotZoneEntity, BinarySensorEntity):
     #: Which ``ComfortVerdict`` fields to publish as the explanation.
     _attribute_keys: tuple[str, ...] = ()
 
-    def _comfort_verdict(self) -> Any:
-        """The analyser's verdict for this room, or ``None`` if unsampled."""
-        return self.coordinator.comfort.get(self._zone_id)
-
     @property
     def available(self) -> bool:
         """Unknown is not a fault state.
@@ -300,16 +296,20 @@ class _ComfortBinarySensor(ClimatePilotZoneEntity, BinarySensorEntity):
         """
         if not super().available:
             return False
-        verdict = self._comfort_verdict()
-        return verdict is not None and verdict.verdict != COMFORT_UNKNOWN
+        # During a rebind the device is reachable, but the old window is not
+        # attributable to this room. Publish "unknown" until it ages out.
+        if not self.coordinator.comfort_source_trusted(self._zone_id):
+            return True
+        verdict = self.public_comfort
+        return verdict is not None and verdict["verdict"] != COMFORT_UNKNOWN
 
     @property
     def is_on(self) -> bool | None:
         """``None`` whenever there is no verdict that could be trusted."""
-        verdict = self._comfort_verdict()
-        if verdict is None or verdict.verdict == COMFORT_UNKNOWN:
+        verdict = self.public_comfort
+        if verdict is None or verdict["verdict"] == COMFORT_UNKNOWN:
             return None
-        return verdict.verdict == self._verdict
+        return verdict["verdict"] == self._verdict
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -320,17 +320,16 @@ class _ComfortBinarySensor(ClimatePilotZoneEntity, BinarySensorEntity):
         reported as ``None`` rather than guessed when the engine does not
         publish it -- an invented threshold would be worse than a missing one.
         """
-        verdict = self._comfort_verdict()
+        verdict = self.public_comfort
         attributes: dict[str, Any] = {
-            "verdict": None if verdict is None else verdict.verdict,
+            "verdict": None if verdict is None else verdict["verdict"],
             "dwell_seconds": _dwell_seconds(self.coordinator, self._verdict),
         }
         if verdict is None:
             attributes["evaluated"] = False
             return attributes
         attributes["evaluated"] = True
-        detail = verdict.as_dict()
-        attributes.update({key: detail.get(key) for key in self._attribute_keys})
+        attributes.update({key: verdict.get(key) for key in self._attribute_keys})
         return attributes
 
 

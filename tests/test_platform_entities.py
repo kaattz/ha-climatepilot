@@ -54,6 +54,7 @@ from custom_components.climatepilot.binary_sensor import (
 from custom_components.climatepilot.button import ReassessButton, ResumeAutoButton
 from custom_components.climatepilot.climate import ClimatePilotSystemThermostat
 from custom_components.climatepilot.const import (
+    ADVICE_CHECK_SCHEDULE,
     ADVICE_LOWER_SUPPLY,
     ADVICE_NONE,
     ADVICE_RAISE_SUPPLY,
@@ -335,7 +336,12 @@ class FakeCombinationReport:
         self.distinct_count = distinct_count
         self.total_demand_seconds = total_demand_seconds
         self.stats = tuple(
-            SimpleNamespace(key=key, total_seconds=seconds) for key, seconds in stats
+            SimpleNamespace(
+                key=key,
+                total_seconds=seconds,
+                zone_ids=() if key == "none" else tuple(key.split("+")),
+            )
+            for key, seconds in stats
         )
         self.current_key = current_key
         self.current_seconds = current_seconds
@@ -646,6 +652,12 @@ class FakeCoordinator:
         }
         self.heat_state = FSM_HEATING
         self.heat_summary = "客厅正在要热"
+        self.public_heat_summary = "有房间正在要热"
+        self.public_timeline = []
+        self.combination_coverage_complete = True
+        self.advisor_revision = "advisor-r1"
+        self.heating_controls = {"revision": "r1", "phase": "idle"}
+        self.heating_reminder = None
         self.supply_summary = "曲线 43.5℃ + 室温闭环 -1.0℃"
         self.timeline = deque(maxlen=30)
         self.active_zone_count = 2
@@ -731,6 +743,9 @@ class FakeCoordinator:
     def unexplained_burns(self) -> int:
         burner = self.diagnostics_snapshot.get("burner") or {}
         return int(burner.get("unexplained_burns_24h", 0))
+
+    def comfort_source_trusted(self, zone_id: str) -> bool:
+        return zone_id in self.zones
 
     def comfort_for(self, zone_id: str) -> object | None:
         return self.comfort.get(zone_id)
@@ -1738,19 +1753,38 @@ def test_heating_state_sensor_maps_fsm_constants() -> None:
     assert entity.options == list(ENTITY_STRINGS["sensor"]["heating_state"]["state"])
 
 
+def test_heating_reminder_is_optional_and_keeps_the_original_state() -> None:
+    coordinator = FakeCoordinator(compensation=FakeCompensation())
+    sensor = HeatingStateSensor(coordinator)
+    value = sensor.native_value
+    assert "heating_reminder" not in sensor.extra_state_attributes
+    coordinator.heating_reminder = {"status": "insufficient", "reason": "missing_temperature"}
+    assert sensor.extra_state_attributes["heating_reminder"] == coordinator.heating_reminder
+    assert sensor.native_value == value
+
+
 def test_heating_entities_share_summaries_and_show_latest_fifteen_events() -> None:
     coordinator = FakeCoordinator(compensation=FakeCompensation())
     sensor = HeatingStateSensor(coordinator)
+    assert sensor.extra_state_attributes["heating_controls"] == coordinator.heating_controls
     assert sensor.extra_state_attributes["recent_events"] == []
     events = [{"summary": f"事件 {index}"} for index in range(22)]
-    coordinator.timeline.extend(events)
+    coordinator.public_timeline.extend(events)
+    coordinator.timeline.append({"summary": "客厅正在要热"})
+    coordinator.heating_controls.update(phase="error", message="客厅回读失败")
     thermostat = ClimatePilotSystemThermostat(coordinator)
     for entity in (sensor, thermostat):
         attrs = entity.extra_state_attributes
-        assert attrs["summary"] == coordinator.heat_summary
+        assert attrs["summary"] == coordinator.public_heat_summary
         assert attrs["supply_summary"] == coordinator.supply_summary
+        assert "zone_sources" not in attrs and "zone_reason_codes" not in attrs
+        assert "客厅" not in str(attrs) and "living_room" not in str(attrs)
     assert sensor.extra_state_attributes["recent_events"] == events[::-1][:15]
-    assert list(coordinator.timeline) == events
+    assert sensor.extra_state_attributes["advisor_revision"] == "advisor-r1"
+    controls = sensor.extra_state_attributes["heating_controls"]
+    assert controls["phase"] == "error" and "重试" in controls["message"]
+    assert coordinator.heating_controls["message"] == "客厅回读失败"
+    assert coordinator.timeline[0]["summary"] == "客厅正在要热"
 
 
 @pytest.mark.asyncio
@@ -1900,6 +1934,7 @@ def test_effective_setpoint_sensor_explains_value() -> None:
     assert entity.native_value == 21.5
 
     attributes = entity.extra_state_attributes
+    assert attributes["zone_id"] == "living_room"
     assert attributes["base"] == 21.0
     assert attributes["summary"] == coordinator.zone_summary("living_room")
     assert attributes["adjustment_delta"] == 0.5
@@ -2076,15 +2111,16 @@ def test_degraded_binary_sensor_flags_unusable_weather() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_dominant_zone_combination_publishes_the_engine_key() -> None:
+def test_dominant_zone_combination_anonymises_the_engine_key() -> None:
     coordinator = FakeCoordinator(compensation=FakeCompensation())
     entity = DominantZoneCombinationSensor(coordinator)
-    assert entity.native_value == "living_room+master_bedroom"
+    assert coordinator.combinations.dominant_key == "living_room+master_bedroom"
+    assert entity.native_value == "multi"
 
     attributes = entity.extra_state_attributes
     assert attributes["evaluated"] is True
     assert attributes["dominant_share"] == 0.62
-    assert attributes["current_key"] == "living_room+master_bedroom"
+    assert attributes["current_key"] == "multi"
     assert attributes["distinct_count"] == 2
 
 
@@ -2104,6 +2140,37 @@ def test_dominant_zone_combination_reports_none_demand_honestly() -> None:
     )
     coordinator = FakeCoordinator(compensation=FakeCompensation(), combinations=report)
     assert DominantZoneCombinationSensor(coordinator).native_value == "none"
+    coordinator.combination_coverage_complete = False
+    entity = DominantZoneCombinationSensor(coordinator)
+    assert entity.native_value == "unknown"
+    assert "未记录到明确请求" in entity.extra_state_attributes["coverage_note"]
+
+
+@pytest.mark.parametrize(
+    ("actions", "expected"),
+    [
+        (("heating", "heating", None), "multi"),
+        (("heating", "idle", None), "unknown"),
+        (("idle", "idle", None), "unknown"),
+        (("idle", "idle", "heating"), "single"),
+        (("idle", "idle", "idle"), "none"),
+    ],
+)
+def test_combination_uses_live_three_state_requests_without_disclosing_names(actions, expected):
+    report = FakeCombinationReport(dominant_key="living_room")
+    coordinator = FakeCoordinator(compensation=FakeCompensation(), combinations=report)
+    coordinator.combination_coverage_complete = False
+    for zone, action in zip(coordinator.zones.values(), actions, strict=True):
+        zone.hvac_action = action
+    for cls in (DominantZoneCombinationSensor, ZoneCombinationCountSensor, Combinations24hSensor):
+        attributes = cls(coordinator).extra_state_attributes
+        assert attributes["current_key"] == expected
+        assert attributes["dominant_key"] == "single"
+        assert attributes["coverage_complete"] is False
+        assert "请求覆盖不足" in attributes["coverage_note"]
+        assert "stats" not in attributes and "combinations" not in attributes
+        assert "living_room" not in str(attributes) and "master_bedroom" not in str(attributes)
+    assert report.dominant_key == "living_room"
 
 
 def test_dominant_zone_combination_flags_a_diffuse_pattern() -> None:
@@ -2133,10 +2200,10 @@ def test_zone_combination_count_reads_distinct_count() -> None:
     assert entity.native_value == 2
 
     attributes = entity.extra_state_attributes
-    assert attributes["dominant_key"] == "living_room+master_bedroom"
+    assert attributes["dominant_key"] == "multi"
     # Groups include the empty set; the count deliberately does not.
     assert attributes["total_groups"] == 3
-    assert attributes["combinations"] == ["living_room+master_bedroom", "living_room", "none"]
+    assert "combinations" not in attributes
 
 
 def test_combinations_24h_publishes_demand_seconds_not_the_count() -> None:
@@ -2153,9 +2220,11 @@ def test_combinations_24h_publishes_demand_seconds_not_the_count() -> None:
     assert entity.native_unit_of_measurement == UnitOfTime.SECONDS
 
     attributes = entity.extra_state_attributes
-    # The engine's own export travels verbatim, so entity and diagnostics agree.
+    # Anonymising the grouping must not change the original total or share.
     assert attributes["total_demand_seconds"] == 5400.0
-    assert attributes["dominant_key"] == "living_room+master_bedroom"
+    assert attributes["dominant_key"] == "multi"
+    assert attributes["dominant_share"] == 0.62
+    assert "stats" not in attributes
     # ... and the minutes copy saves the user the division.
     assert attributes["total_demand_minutes"] == 90.0
 
@@ -2234,6 +2303,44 @@ def test_unexplained_burns_are_unknown_when_the_burner_is_blind() -> None:
 # ---------------------------------------------------------------------------
 # V0.2 zone-level comfort sensors
 # ---------------------------------------------------------------------------
+
+
+def test_shared_comfort_is_independent_of_hidden_requests_and_old_sources() -> None:
+    coordinator = FakeCoordinator(compensation=FakeCompensation())
+    zone_id = "living_room"
+    verdict = ComfortVerdictSensor(coordinator, zone_id)
+    advice = ComfortAdviceSensor(coordinator, zone_id)
+    flags = [
+        OverheatingBinarySensor(coordinator, zone_id),
+        UnderheatingBinarySensor(coordinator, zone_id),
+    ]
+    outputs = []
+    for hidden in (False, True):
+        reasons = ("overheat_dwell_exceeded",)
+        if hidden:
+            reasons += ("other_zone_demanding_heat",)
+        coordinator.comfort[zone_id] = FakeComfortVerdict(
+            zone_id,
+            verdict=COMFORT_OVERHEATING,
+            advice=ADVICE_LOWER_SUPPLY if hidden else ADVICE_CHECK_SCHEDULE,
+            reason_codes=reasons,
+        )
+        assert advice.native_value == "check_room_temperature"
+        details = [entity.extra_state_attributes for entity in (verdict, advice, *flags)]
+        assert details[0]["advice"] == advice.native_value
+        assert "other_zone_demanding_heat" not in str(details)
+        assert coordinator.comfort[zone_id].reason_codes == reasons
+        outputs.append(
+            (verdict.native_value, advice.native_value, [flag.is_on for flag in flags], details)
+        )
+    assert outputs[0] == outputs[1]
+    coordinator.comfort_source_trusted = lambda _: False
+    assert verdict.native_value == COMFORT_UNKNOWN
+    assert advice.native_value is None
+    assert all(flag.available and flag.is_on is None for flag in flags)
+    for entity in (verdict, advice, *flags):
+        assert entity.extra_state_attributes["evaluated"] is False
+        assert "reason_codes" not in entity.extra_state_attributes
 
 
 def test_comfort_verdict_sensor_maps_verdict_constants() -> None:
@@ -2943,6 +3050,10 @@ class TestCoordinatorDoubleMatchesReality:
 
     #: Attributes the platform layer reads off the coordinator.
     REQUIRED_ATTRS = (
+        "public_timeline",
+        "public_heat_summary",
+        "combination_coverage_complete",
+        "advisor_revision",
         "timeline",
         "heat_summary",
         "supply_summary",
@@ -2980,6 +3091,7 @@ class TestCoordinatorDoubleMatchesReality:
 
     #: Methods the platform layer calls on the coordinator.
     REQUIRED_METHODS = (
+        "comfort_source_trusted",
         "async_set_system_target_temperature",
         "zone_summary",
         "async_set_control_mode",

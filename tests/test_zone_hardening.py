@@ -61,10 +61,13 @@ async def test_custom_signal_must_be_known_and_cannot_mask_device_failure(hass):
 async def test_partial_loss_only_revokes_owned_heat(hass, owned, others_active):
     coordinator = active_system(hass)
     if owned:
+        attrs = hass.states.get(BOILER).attributes
+        set_state(hass, BOILER, "off", attrs)
         for seconds in range(0, 421, 30):
             await run_cycle(coordinator, T0 + timedelta(seconds=seconds))
             if coordinator.state_machine.heat_requested:
                 break
+        set_state(hass, BOILER, "heat", attrs)
     assert coordinator.state_machine.heat_requested == owned
     hass._climatepilot_calls.clear()
     set_state(hass, GUEST, "unavailable")

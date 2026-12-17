@@ -651,6 +651,29 @@ def test_schedule_round_trips_through_text() -> None:
 # ---------------------------------------------------------------------------
 # heat source
 # ---------------------------------------------------------------------------
+def test_heat_source_confirms_legacy_sensor_only_on_request() -> None:
+    hass = build_hass()
+    hass.add_sensor("sensor.heat", "off")
+    flow = make_options_flow(entry_with(burner_state_entity="sensor.heat"), hass)
+    saved = expect_saved(run(submit(flow, of.STEP_HEAT_SOURCE, {})))
+    assert "burner_confirmation" not in saved
+    key = "dhw_burner_state_entity"
+    duplicate = run(submit(flow, of.STEP_HEAT_SOURCE, {key: "sensor.heat"}))
+    assert duplicate["errors"] == {key: "duplicate_burner"}
+    confirmed = expect_saved(run(submit(flow, of.STEP_HEAT_SOURCE, {"burner_confirmed": True})))
+    assert confirmed["burner_confirmation"]["burner_state_entity"] == "sensor.heat"
+    assert "burner_confirmed" not in confirmed
+
+
+@pytest.mark.parametrize("value", ["false", "true", 1, None])
+def test_legacy_confirmation_never_coerces_an_unchecked_value(value) -> None:
+    schema = of.heat_source_schema(
+        {CONF_BOILER_ENTITY: BOILER, "burner_state_entity": "sensor.old"}
+    )
+    with pytest.raises(vol.Invalid):
+        schema({"burner_confirmed": value})
+
+
 def test_heat_source_form_carries_the_stored_values() -> None:
     flow = make_options_flow(entry_with(), build_hass())
     result = run(render(flow, of.STEP_HEAT_SOURCE))
@@ -667,6 +690,35 @@ def test_heat_source_form_carries_the_stored_values() -> None:
     assert defaults[CONF_VERIFY_HEATING_ONLY] is False
     assert defaults[CONF_VERIFY_SUPPLY_TEMP] is False
     assert defaults[CONF_VERIFY_MIN_FLOW] is False
+
+
+def test_reminder_weather_binding_is_optional_and_independent_of_the_outdoor_probe() -> None:
+    key = "heating_reminder_weather_entity"
+    hass = build_hass()
+    hass.states.set("weather.home", "rainy", {"supported_features": 3})
+    flow = make_options_flow(entry_with(), hass)
+    assert run(render(flow, of.STEP_HEAT_SOURCE))["data_schema"]({}).get(key) is None
+    saved = expect_saved(run(submit(flow, of.STEP_HEAT_SOURCE, {key: "weather.home"})))
+    assert saved[key] == "weather.home"
+    assert saved[CONF_OUTDOOR_TEMP_ENTITY] == OUTDOOR
+    assert saved[CONF_WEATHER_MODE] == WEATHER_MODE_SUGGEST
+
+    restored = make_options_flow(entry_with(**saved), build_hass())
+    assert run(render(restored, of.STEP_HEAT_SOURCE))["data_schema"]({})[key] == "weather.home"
+    cleared = expect_saved(run(submit(restored, of.STEP_HEAT_SOURCE, {key: None})))
+    assert cleared == {**saved, key: None}
+
+
+@pytest.mark.parametrize("entity", ["weather.missing", "weather.hourly", "sensor.impostor"])
+def test_reminder_requires_a_daily_weather_entity(entity: str) -> None:
+    key = "heating_reminder_weather_entity"
+    hass = build_hass()
+    hass.states.set("weather.hourly", "rainy", {"supported_features": 2})
+    hass.states.set("sensor.impostor", "1", {"supported_features": 1})
+    flow = make_options_flow(entry_with(), hass)
+    result = run(submit(flow, of.STEP_HEAT_SOURCE, {key: entity}))
+    assert result["errors"] == {key: "invalid_reminder_weather"}
+    assert key not in flow.config
 
 
 @pytest.mark.parametrize(
@@ -752,6 +804,27 @@ def test_heat_source_saves_the_attestations_and_the_curve() -> None:
     assert data[CONF_VERIFY_MIN_FLOW] is True
     assert data[CONF_WEATHER_CURVE]["supply_design"] == 45.0
     assert data[CONF_WEATHER_CURVE]["night_offset"] == 0.0
+
+
+def test_direct_boiler_change_does_not_transfer_prechecked_verifications() -> None:
+    hass = build_hass()
+    hass.add_climate("climate.other", hvac_modes=["heat", "off"])
+    hass.add_sensor("sensor.heat", "off")
+    checked = dict.fromkeys(of.VERIFY_KEYS, True)
+    flow = make_options_flow(entry_with(burner_state_entity="sensor.heat", **checked), hass)
+    change = {CONF_BOILER_ENTITY: "climate.other", "burner_confirmed": True}
+    saved = expect_saved(run(submit(flow, of.STEP_HEAT_SOURCE, change)))
+    assert saved[CONF_BOILER_ENTITY] == "climate.other"
+    assert all(saved[key] is False for key in of.VERIFY_KEYS)
+    assert of.burner_confirmed_at(saved) is None
+
+    new_flow = make_options_flow(entry_with(**saved), build_hass())
+    new_flow.hass.add_climate("climate.other", hvac_modes=["heat", "off"])
+    new_flow.hass.add_sensor("sensor.heat", "off")
+    confirm = {**checked, "burner_confirmed": True}
+    verified = expect_saved(run(submit(new_flow, of.STEP_HEAT_SOURCE, confirm)))
+    assert all(verified[key] is True for key in of.VERIFY_KEYS)
+    assert of.burner_confirmed_at(verified) is not None
 
 
 def test_heat_source_rejects_an_unknown_boiler() -> None:

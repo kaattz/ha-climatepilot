@@ -309,6 +309,23 @@ def test_boiler_step_labels_cover_the_boiler_and_its_sensors() -> None:
     for path in (STRINGS, EN, ZH):
         tree = load(path)
         assert keys_at(tree, "config", "step", cf.STEP_BOILER, "data") == expected, path
+        options = keys_at(tree, "options", "step", of.STEP_HEAT_SOURCE, "data")
+        assert {const.CONF_BURNER_CONFIRMED, *expected} <= options, path
+
+
+def test_both_burner_selectors_are_state_sensors_and_probes_are_temperature_only() -> None:
+    assert set(of.BOILER_TEMPERATURE_KEYS) == {
+        const.CONF_RETURN_TEMP_ENTITY,
+        const.CONF_SUPPLY_PROBE_ENTITY,
+    }
+    for schema in (of.boiler_schema({}), of.heat_source_schema({})):
+        fields = {marker.schema: field for marker, field in schema.schema.items()}
+        for key in of.BOILER_SENSOR_KEYS:
+            sensor = fields[key].validators[1]
+            expected = of.sensor_selector(
+                device_class="temperature" if key in of.BOILER_TEMPERATURE_KEYS else None
+            )
+            assert sensor.config == expected.config
 
 
 def test_diagnostics_labels_cover_every_tuning_key() -> None:
@@ -345,6 +362,15 @@ def test_every_error_the_flows_can_return_is_translated() -> None:
 #: Error keys the helpers can produce, spelled out so the extraction regex does
 #: not depend on how a return statement happens to be formatted.
 _KNOWN_ERROR_KEYS = {
+    "duplicate_burner",
+    "invalid_burner",
+    "wrong_circuit",
+    "busy",
+    "revision_conflict",
+    "active_heat_request",
+    "storage_error",
+    "reload_failed",
+    "rollback_failed",
     "boiler_not_found",
     "boiler_unavailable",
     "no_hvac_modes",
@@ -354,6 +380,7 @@ _KNOWN_ERROR_KEYS = {
     "zone_not_found",
     "invalid_curve",
     "invalid_feedback",
+    "invalid_reminder_weather",
     "invalid_schedule",
     "invalid_range",
     "invalid_delta_t_range",

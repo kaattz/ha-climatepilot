@@ -19,6 +19,7 @@ thermostat is absent.
 from __future__ import annotations
 
 import logging
+from inspect import isawaitable
 from typing import Any
 
 import voluptuous as vol
@@ -30,6 +31,7 @@ from homeassistant.helpers import entity_registry
 from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.typing import ConfigType
 
+from .advisor_api import async_register_advisor
 from .base import ENTITY_ID_PREFIX
 from .const import (
     CONF_ZONE_ENTITY,
@@ -115,6 +117,7 @@ def _first_coordinator(hass: HomeAssistant) -> ClimatePilotCoordinator | None:
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Set up the integration (no YAML configuration is supported)."""
     async_register_settings(hass)
+    async_register_advisor(hass)
     return True
 
 
@@ -177,7 +180,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         entry.entry_id, None
     )
     if coordinator is not None:
-        coordinator.async_shutdown_listeners()
+        pending = coordinator.async_shutdown_listeners()
+        if isawaitable(pending):
+            await pending
 
     if not _first_coordinator(hass):
         _async_remove_services(hass)

@@ -25,7 +25,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, SupportsResponse
 from homeassistant.helpers import frame
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -36,6 +36,7 @@ from custom_components.climatepilot.const import (
     CONF_BURNER_STATE_ENTITY,
     CONF_CONTROL_MODE,
     CONF_HEAT_SOURCE,
+    CONF_HEATING_REMINDER_WEATHER_ENTITY,
     CONF_OUTDOOR_STALE_MINUTES,
     CONF_OUTDOOR_TEMP_ENTITY,
     CONF_SYSTEM_NAME,
@@ -659,6 +660,8 @@ async def test_failed_revoke_preserves_request_and_retries(hass):
     )
     coordinator._started_at = T0 - timedelta(hours=1)
     # Drive FSM into holding our own request.
+    attrs = hass.states.get(BOILER).attributes
+    set_state(hass, BOILER, "off", attrs)
     moment = T0
     for offset in range(0, 420, 30):
         moment = T0 + timedelta(seconds=offset)
@@ -667,6 +670,7 @@ async def test_failed_revoke_preserves_request_and_retries(hass):
             break
     assert coordinator.state_machine.heat_requested is True
 
+    set_state(hass, BOILER, "heat", attrs)
     # Pause while the adapter write fails.
     coordinator.control_mode = CONTROL_MODE_PAUSED
     with patch.object(coordinator.adapter, "async_set_hvac_mode", AsyncMock(return_value=False)):
@@ -940,7 +944,7 @@ async def test_decisions_are_bounded_and_identical_heartbeats_are_quiet(hass):
         await run_cycle(c, T0 + timedelta(seconds=10))
         await run_cycle(c, T0 + timedelta(seconds=15))
         await hass.async_block_till_done()
-        assert events == list(c.timeline)
+        assert events == c.public_timeline
         assert [e["category"] for e in events].count("control_mode") == 1
     finally:
         unsubscribe()
@@ -948,11 +952,12 @@ async def test_decisions_are_bounded_and_identical_heartbeats_are_quiet(hass):
         c._record_event(T0, "test", str(i))
     assert len(c.timeline) == 30 and "timeline" not in c._state_payload()
     attrs = HeatingStateSensor(c).extra_state_attributes
-    assert [event["summary"] for event in attrs["recent_events"]] == [
-        str(i) for i in range(32, 17, -1)
+    assert [event["summary"] for event in list(c.timeline)[-15:]] == [
+        str(i) for i in range(18, 33)
     ]
+    assert attrs["recent_events"] == list(reversed(c.public_timeline))[:15]
     thermostat = ClimatePilotSystemThermostat(c).extra_state_attributes
-    assert attrs["summary"] == thermostat["summary"] == c.heat_summary
+    assert attrs["summary"] == thermostat["summary"] == c.public_heat_summary
     assert attrs["supply_summary"] == thermostat["supply_summary"] == c.supply_summary
     assert SuggestedSupplyTempSensor(c).extra_state_attributes["summary"] == c.supply_summary
     assert EffectiveSetpointSensor(c, "living_room").extra_state_attributes[
@@ -1099,6 +1104,53 @@ def verified_controller(hass, **extra):
     coordinator._started_at = T0 - timedelta(hours=1)
     pin_clock(coordinator)
     return coordinator
+
+
+async def test_heating_reminder_keeps_control_sequence_with_slow_forecast(hass):
+    """Compare real room, boiler mode and supply writes with the observer on/off."""
+    import asyncio
+
+    weather = "weather.test_forecast"
+    set_state(hass, weather, "cloudy", {"temperature_unit": "°C", "supported_features": 1})
+    loading = asyncio.Event()
+    release = asyncio.Event()
+    lock_states = []
+
+    async def forecast(call):
+        lock_states.append(co.cycle_lock.locked())
+        loading.set()
+        await release.wait()
+        return {weather: {"forecast": [
+            {"datetime": "2026-10-08", "temperature": 7},
+            {"datetime": "2026-10-09", "temperature": 10},
+        ]}}
+
+    hass.services.async_register("weather", "get_forecasts", forecast, supports_response=SupportsResponse.ONLY)
+    sequences = []
+    for source in (None, weather):
+        co = verified_controller(hass, **{CONF_HEATING_REMINDER_WEATHER_ENTITY: source})
+        del co.async_shutdown_listeners
+        set_state(hass, BOILER, "off", {**hass.states.get(BOILER).attributes, "temperature": 52})
+        hass._climatepilot_calls.clear()
+        co.async_setup_listeners()
+        if source:
+            await asyncio.wait_for(loading.wait(), 2)
+        else:
+            assert co.reminder is None
+        try:
+            async with asyncio.timeout(4):
+                for seconds in (0, 61, 241):
+                    await run_cycle(co, T0 + timedelta(seconds=seconds))
+        finally:
+            if source:
+                release.set()
+        await hass.async_block_till_done()
+        sequences.append(calls_to(hass, "climate"))
+        co.async_shutdown_listeners()
+    assert lock_states == [False]
+    assert sequences[0] == sequences[1]
+    assert {data["entity_id"] for _, data in sequences[0]} == {BOILER, LIVING, MASTER}
+    assert {service for service, _ in sequences[0]} == {"set_hvac_mode", "set_temperature"}
 
 
 async def test_late_boiler_and_live_step_recovery(hass):

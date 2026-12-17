@@ -1,4 +1,4 @@
-# ClimatePilot 0.6.0 · Native Lovelace sections, no custom cards.
+# ClimatePilot 0.7.0 · Native Lovelace sections, no custom cards.
 # Decisions and controls first, rooms next, then the evidence behind them.
 #
 # HOW TO USE
@@ -157,7 +157,7 @@ views:
               {% set room = 'sensor.cp_living_room_comfort_verdict' %}
               {% set pct = state_attr(room, 'compliance_pct') %}
               {% set minutes = state_attr(room, 'overheated_minutes') %}
-              24 小时达标率 **{{ (pct | string ~ '%') if pct is number else '—' }}**　·　超温 **{{ minutes if minutes is number else '—' }}** 分钟
+              近 24 小时按控制计算目标的达标率 **{{ (pct | string ~ '%') if pct is number else '—' }}**　·　超温 **{{ minutes if minutes is number else '—' }}** 分钟
 
           - type: tile
             entity: sensor.cp_living_room_effective_setpoint
@@ -250,7 +250,7 @@ views:
               {% set room = 'sensor.cp_master_bedroom_comfort_verdict' %}
               {% set pct = state_attr(room, 'compliance_pct') %}
               {% set minutes = state_attr(room, 'overheated_minutes') %}
-              24 小时达标率 **{{ (pct | string ~ '%') if pct is number else '—' }}**　·　超温 **{{ minutes if minutes is number else '—' }}** 分钟
+              近 24 小时按控制计算目标的达标率 **{{ (pct | string ~ '%') if pct is number else '—' }}**　·　超温 **{{ minutes if minutes is number else '—' }}** 分钟
 
           - type: tile
             entity: sensor.cp_master_bedroom_effective_setpoint
@@ -330,17 +330,15 @@ views:
       - type: grid
         cards:
           - type: heading
-            heading: 燃烧质量
+            heading: 燃烧统计（旧口径）
             heading_style: title
             icon: mdi:fire-alert
 
-          # Grades the *heating* burns by their average length. Domestic hot
-          # water is graded separately and never drags this down, so a shower
-          # cannot make the floor heating look like short cycling.
+          # The legacy source can include interrupted or unclassified cycles.
           - type: tile
             entity: sensor.cp_cycling_quality
             color: grey
-            name: 采暖燃烧质量
+            name: 燃烧质量（旧口径）
 
           - type: tile
             entity: sensor.cp_burner_starts_24h
@@ -364,7 +362,7 @@ views:
           - type: tile
             entity: binary_sensor.cp_short_cycle_alert
             color: grey
-            name: 短循环告警
+            name: 短循环告警（旧口径）
 
           - type: tile
             entity: binary_sensor.cp_degraded
@@ -379,7 +377,9 @@ views:
               {% set runtime = state_attr(sensor_id, 'heating_runtime_minutes_24h') %}
               {% set avg = state_attr(sensor_id, 'average_heating_burn_seconds') %}
               {% set bins = state_attr(sensor_id, 'histogram_heating') %}
-              **近 24 小时**　采暖 {{ runtime if runtime is number else '—' }} 分钟 · 平均每次 {{ ((avg / 60) | round(1)) if avg is number else '—' }} 分钟
+              **近 24 小时**　运行 {{ runtime if runtime is number else '—' }} 分钟 · 平均每次 {{ ((avg / 60) | round(1)) if avg is number else '—' }} 分钟
+
+              旧口径，历史回路未核实，可能包含故障或失联中断的周期。完整采暖周期请看侧栏采暖总览的每日汇总。
 
               {% if bins is mapping %}
               | 单次时长 | 次数 | 单次时长 | 次数 |
@@ -402,11 +402,11 @@ views:
               - type: attribute
                 entity: sensor.cp_cycling_quality
                 attribute: grade_heating_24h
-                name: 采暖燃烧分级
+                name: 原来源的采暖分级
               - type: attribute
                 entity: sensor.cp_cycling_quality
                 attribute: grade_dhw_24h
-                name: 生活热水分级
+                name: 原来源的生活热水分级
               - type: attribute
                 entity: sensor.cp_unexplained_burns_24h
                 attribute: demand_active
@@ -441,12 +441,12 @@ views:
               {% set trusted = state_attr('sensor.cp_degree_days_today', 'trusted') %}
               今日室外温度覆盖率 **{{ ((coverage * 100) | round(1) | string ~ '%') if coverage is number else '—' }}** · {{ '数据可信' if trusted is true else '采样不足' if trusted is false else '暂无数据' }}
 
-              全屋燃气表包含生活热水与做饭用气，不能直接据此判断采暖节气量。
+              全屋燃气表包含生活热水与做饭用气。旧实体的今日用气可能从前一日最后一次巡检起算，侧栏每日汇总按本地零点起算。
 
           - type: tile
             entity: sensor.cp_gas_today
             color: grey
-            name: 今日用气量
+            name: 今日用气量（旧口径）
 
           - type: tile
             entity: sensor.cp_gas_yesterday
@@ -476,7 +476,7 @@ views:
             name: 每度日用气量（本月）
 
       # ------------------------------------------------------------------
-      # 2. Demand combinations - which rooms ask for heat together
+      # 2. Anonymous demand categories and totals
       # ------------------------------------------------------------------
       - type: grid
         cards:
@@ -485,31 +485,36 @@ views:
             heading_style: title
             icon: mdi:call-merge
 
-          # The pair/group that accounts for most of the window's heating
-          # time, e.g. "living_room+master_bedroom". `none` means no zone asked
-          # for heat at all - a measurement, not a missing value.
+          - type: markdown
+            content: |-
+              {% set report = 'sensor.cp_combinations_24h' %}
+              {% if state_attr(report, 'evaluated') != true %}
+              暂无组合报告
+              {% else %}
+              {% set key = state_attr(report, 'current_key') %}
+              {{ {'single':'当前单区请求','multi':'当前多区请求','none':'当前明确无请求'}.get(key, '当前请求未知') }}。主导组合只显示分类。
+              {% if state_attr(report, 'coverage_complete') != true %}
+              请求覆盖不足，仅统计已观测到的请求。
+              {% endif %}
+              {% endif %}
           - type: tile
             entity: sensor.cp_dominant_zone_combination
             color: grey
-            name: 主导组合
+            name: 主导组合分类
 
           - type: tile
             entity: sensor.cp_zone_combination_count
             color: grey
             name: 组合种类数
 
-          # State is accumulated demand time (seconds); the full breakdown
-          # per combination sits in its attributes.
+          # State is cumulative demand time in seconds.
           - type: tile
             entity: sensor.cp_combinations_24h
             color: grey
             name: 有需求总时长
 
-          # Attribute view: the whole CombinationReport, including the share
-          # each combination held and whether any of them is dominant enough
-          # to be called a pattern.
           - type: entities
-            title: 组合明细
+            title: 组合汇总
             show_header_toggle: false
             entities:
               - type: attribute
@@ -523,7 +528,7 @@ views:
               - type: attribute
                 entity: sensor.cp_combinations_24h
                 attribute: current_key
-                name: 当前组合
+                name: 当前组合分类
               - type: attribute
                 entity: sensor.cp_combinations_24h
                 attribute: total_demand_minutes

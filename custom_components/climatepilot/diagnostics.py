@@ -5,10 +5,9 @@ this module is deliberately conservative: it exports the *decision context* -
 what the integration thought, and why - and never exports credentials, tokens or
 anything from ``.storage`` verbatim.
 
-Entity IDs are included because they are the whole point of the export (they are
-what makes a support report actionable) and are not secret. Any key whose name
-looks like a secret is redacted defensively, so a future option added without
-thinking about this file still cannot leak through it.
+Room details are exported only for an administrator who can read all current
+bindings. The timeline always uses the public projection: current permissions
+alone cannot authorise past room bindings.
 """
 
 from __future__ import annotations
@@ -16,13 +15,18 @@ from __future__ import annotations
 from typing import Any
 
 from homeassistant.components.diagnostics import async_redact_data
+from homeassistant.components.http import KEY_HASS_USER
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.http import current_request
 
-from .const import DOMAIN
+from .advisor_api import RoomAccess
+from .const import CONF_ZONES, DOMAIN
 
 #: Keys redacted wherever they appear. Names only - no values are ever listed.
 TO_REDACT: set[str] = {
+    # Raw entry data can retain bindings superseded by entry.options.
+    CONF_ZONES,
     "password",
     "token",
     "access_token",
@@ -120,7 +124,25 @@ async def async_get_config_entry_diagnostics(
         ),
     }
 
-    # --- per-zone explainability ------------------------------------------
+    snapshot = coordinator.diagnostics_snapshot
+    public_keys = (
+        "burner",
+        "heat_state",
+        "heat_decision",
+        "active_zones",
+        "unknown_zones",
+        "control_mode",
+    )
+    payload["diagnostics"] = {key: snapshot[key] for key in public_keys if key in snapshot}
+    payload["timeline"] = list(coordinator.public_timeline)
+    request = current_request.get()
+    user = request.get(KEY_HASS_USER) if request is not None else None
+    if user is None or not RoomAccess(coordinator, user).admin_details:
+        payload["zones"] = {}
+        payload["schedules"] = {}
+        return payload
+
+    # --- current, authorised per-zone explainability -----------------------
     payload["zones"] = {
         zone_id: {
             "entity_id": zone.entity_id,
@@ -168,10 +190,6 @@ async def async_get_config_entry_diagnostics(
         }
         for zone_id, zone in coordinator.zones.items()
     }
-
-    # --- burner / short-cycle diagnostics ---------------------------------
-    payload["diagnostics"] = coordinator.diagnostics_snapshot
-    payload["timeline"] = list(coordinator.timeline)
 
     # --- schedule definitions (so a report shows the configured intent) ----
     payload["schedules"] = {

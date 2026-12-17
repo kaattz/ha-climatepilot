@@ -607,6 +607,79 @@ def test_set_supply_decision_once_already_heating() -> None:
     assert decision.target_supply == pytest.approx(46.0)
 
 
+@pytest.mark.parametrize("supply", [None, 46.0])
+@pytest.mark.parametrize("stop", ["paused", "fault", "satisfied"])
+def test_external_heat_does_not_become_ours_after_prepare_or_restart(supply, stop):
+    """Publishing a supply target does not transfer ownership of heat mode."""
+    fsm = machine(caps())
+    start = T0 + timedelta(seconds=FAST.demand_on_debounce)
+    ready = start + timedelta(seconds=FAST.valve_preopen_wait)
+    for at in (T0, start, ready):
+        result = fsm.evaluate(data(at, active=1, boiler_mode=HVAC_MODE_HEAT), supply=supply)
+        assert result.target_mode is None
+    assert result.state == FSM_HEATING
+    assert result.decision == (DECISION_NONE if supply is None else DECISION_SET_SUPPLY)
+    assert result.target_supply == supply
+    assert not fsm.heat_requested
+
+    restored = machine(caps())
+    restored.restore(fsm.snapshot())
+    at = ready + timedelta(seconds=1)
+    again = restored.evaluate(data(at, active=1, boiler_mode=HVAC_MODE_HEAT), supply=supply)
+    assert again.target_supply == supply
+    assert again.target_mode is None
+    assert not restored.heat_requested
+    if stop == "satisfied":
+        final, _ = run_to_revoke(restored, at + timedelta(seconds=1))
+    else:
+        final = restored.evaluate(
+            data(
+                at + timedelta(seconds=1),
+                boiler_mode=HVAC_MODE_HEAT,
+                mode=CONTROL_MODE_PAUSED if stop == "paused" else CONTROL_MODE_COORDINATE,
+                faulted=stop == "fault",
+            ),
+            supply=None,
+        )
+    assert final.target_mode is None
+    assert final.decision != DECISION_REVOKE_HEAT
+    assert not restored.heat_requested
+    assert restored.last_off_at is None
+
+
+def test_external_heat_disappearing_requires_prepare_before_own_request():
+    fsm = machine(caps())
+    for sec in (0, 60, 240):
+        fsm.evaluate(
+            data(T0 + timedelta(seconds=sec), active=1, boiler_mode=HVAC_MODE_HEAT),
+            supply=None,
+        )
+    at = T0 + timedelta(seconds=241)
+    result = fsm.evaluate(data(at, active=1), supply=None)
+    assert result.state == FSM_PREPARE
+    assert result.target_mode is None
+    assert not fsm.heat_requested
+    result = fsm.evaluate(data(at + timedelta(seconds=FAST.valve_preopen_wait), active=1), supply=None)
+    assert result.decision == DECISION_REQUEST_HEAT
+    assert fsm.heat_requested
+
+
+def test_paused_revoke_exposes_overrun_timing_across_restart():
+    fsm = machine(caps())
+    assert fsm.last_off_at is None
+    at = run_to_heating(fsm) + timedelta(seconds=1)
+    result = fsm.evaluate(
+        data(at, mode=CONTROL_MODE_PAUSED, boiler_mode=HVAC_MODE_HEAT), supply=None
+    )
+    assert result.target_mode == HVAC_MODE_OFF
+    assert fsm.last_off_at == at
+    restored = machine(caps(), HeatSourceConfig(pump_overrun=265))
+    restored.restore(fsm.snapshot())
+    restored.evaluate(data(at + timedelta(seconds=5), mode=CONTROL_MODE_PAUSED), supply=None)
+    assert restored.last_off_at == at
+    assert restored.pump_overrun == 265
+
+
 # ---------------------------------------------------------------------------
 # Degraded
 # ---------------------------------------------------------------------------

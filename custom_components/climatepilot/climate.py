@@ -131,18 +131,12 @@ class ClimatePilotSystemThermostat(ClimatePilotEntity, ClimateEntity):
         compensation = coordinator.compensation
         decision = coordinator.heat_decision
         attributes: dict[str, Any] = {
-            "summary": coordinator.heat_summary,
+            "summary": coordinator.public_heat_summary,
             "supply_summary": coordinator.supply_summary,
             "control_mode": coordinator.control_mode,
             "heat_source_state": coordinator.heat_state,
             "active_zones": coordinator.active_zone_count,
             "unknown_zones": coordinator.unknown_zone_count,
-            "zone_reason_codes": {
-                zone_id: list(zone.reason_codes) for zone_id, zone in coordinator.zones.items()
-            },
-            "zone_sources": {
-                zone_id: coordinator.setpoint_source(zone_id) for zone_id in coordinator.zones
-            },
         }
         if compensation is not None:
             attributes["suggested_supply_temperature"] = compensation.suggested

@@ -14,6 +14,7 @@ from homeassistant.helpers import selector
 from . import const as c
 from . import options_flow as form
 from .base import entity_id_for
+from .options_flow import burner_confirmed_at as burner_confirmed_at
 
 type Settings = dict[str, Any]
 
@@ -50,6 +51,7 @@ def _zone_settings(zone: Settings) -> Settings:
 def export_settings(hass: HomeAssistant, config: Settings) -> Settings:
     """Expose only editable fields, never the entire entry or runtime state."""
     settings = {key: config.get(key, default) for key, (_, default) in _SYSTEM.items()}
+    settings[c.CONF_BURNER_CONFIRMED] = burner_confirmed_at(config) is not None
     settings.update(form.curve_defaults(config))
     settings[c.CONF_WEATHER_MODE] = config.get(c.CONF_WEATHER_MODE) or form.default_weather_mode(
         config
@@ -71,7 +73,7 @@ def _changes(fields: dict[str, tuple[Any, Any]], before: Settings, submitted: Se
             raise ValueError(f"{key} 必须是开关值")
         if isinstance(field, selector.NumberSelector) and type(value) not in (int, float):
             raise ValueError(f"{key} 必须是数字")
-        if key in _SENSORS and value == "":
+        if key in (*_SENSORS, c.CONF_HEATING_REMINDER_WEATHER_ENTITY) and value == "":
             value = None
         if value == before[key]:
             continue
@@ -174,6 +176,9 @@ def apply_settings(hass: HomeAssistant, config: Settings, settings: Settings) ->
             changes[key] = settings.get(key, False)
     if changes.keys() & set(form.VERIFY_KEYS) and c.CONF_WEATHER_MODE in settings:
         changes[c.CONF_WEATHER_MODE] = merged[c.CONF_WEATHER_MODE]
+    reminder = changes.get(c.CONF_HEATING_REMINDER_WEATHER_ENTITY)
+    if reminder is not None and not form.supports_daily_forecast(hass, reminder):
+        raise ValueError("请选择支持逐日预报的天气实体")
     for key in _SENSORS:
         entity = changes.get(key)
         if entity is None:
@@ -200,6 +205,16 @@ def apply_settings(hass: HomeAssistant, config: Settings, settings: Settings) ->
 
     result = deepcopy(config)
     result.update(changes)
+    if errors := form.burner_errors(hass, result, config):
+        reason = next(iter(errors.values()))
+        raise ValueError(
+            {
+                "duplicate_burner": "采暖和生活热水不能使用同一燃烧实体",
+                "invalid_burner": "请选择有效的燃烧状态传感器",
+                "wrong_circuit": "生活热水回路不能确认为采暖燃烧",
+            }[reason]
+        )
+    form.update_burner_confirmation(config, result)
     if c.CONF_ZONES in settings and (c.CONF_ZONES in config or settings[c.CONF_ZONES] != []):
         result[c.CONF_ZONES] = _apply_zones(hass, result, settings[c.CONF_ZONES])
     entities = form.zone_entity_ids(result)

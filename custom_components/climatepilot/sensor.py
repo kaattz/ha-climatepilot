@@ -13,10 +13,8 @@ instead of inventing a state when an engine has not produced a decision yet, and
 every value that could be misread as "zero" is reported as ``None`` rather than
 a fabricated number (design doc 6.1, 11).
 
-The V0.2 diagnostic sensors carry the engine output that explains *why* the
-system behaves as it does: the zone-combination report on
-``combinations_24h`` and the comfort verdict on ``comfort_verdict`` expose their
-engine's ``as_dict()`` so the answer travels with the value (design doc 10.3).
+Shared sensors publish aggregate combinations and room-local comfort evidence.
+Named groupings and cross-room inferences require a separate permission check.
 
 V0.3 adds six system-level sensors for the optional external pipe probes: the
 return temperature and ΔT readings, plus four diagnostic verdicts
@@ -40,6 +38,7 @@ from homeassistant.components.sensor import (
 from homeassistant.const import UnitOfTemperature, UnitOfTime
 from homeassistant.util import dt as dt_util
 
+from .advisor_api import public_heating_controls
 from .base import (
     ClimatePilotDiagnosticEntity,
     ClimatePilotEntity,
@@ -47,14 +46,14 @@ from .base import (
 )
 from .const import (
     ADVICE_CHECK_HYDRAULICS,
-    ADVICE_CHECK_SCHEDULE,
-    ADVICE_LOWER_SUPPLY,
+    ADVICE_CHECK_ROOM_TEMPERATURE,
     ADVICE_NONE,
     ADVICE_RAISE_SUPPLY,
     CALIBRATION_INSUFFICIENT_DATA,
     CALIBRATION_LOWER_CURVE,
     CALIBRATION_NONE,
     CALIBRATION_RAISE_CURVE,
+    COMBINATION_NONE,
     COMFORT_OK,
     COMFORT_OVERHEATING,
     COMFORT_UNDERHEATING,
@@ -86,6 +85,7 @@ from .const import (
     SOURCE_MANUAL,
     SOURCE_SCHEDULE,
 )
+from .zone_coordinator import zone_request
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from homeassistant.config_entries import ConfigEntry
@@ -116,12 +116,13 @@ COMFORT_VERDICTS: list[str] = [
 ]
 
 COMFORT_ADVICE: list[str] = [
-    ADVICE_LOWER_SUPPLY,
+    ADVICE_CHECK_ROOM_TEMPERATURE,
     ADVICE_RAISE_SUPPLY,
     ADVICE_CHECK_HYDRAULICS,
-    ADVICE_CHECK_SCHEDULE,
     ADVICE_NONE,
 ]
+
+COMBINATION_CLASSES: list[str] = ["single", "multi", COMBINATION_NONE, "unknown"]
 
 CYCLING_QUALITIES: list[str] = [
     QUALITY_GOOD,
@@ -200,13 +201,17 @@ class HeatingStateSensor(ClimatePilotEntity, SensorEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         snapshot = self.coordinator.diagnostics_snapshot or {}
         attributes: dict[str, Any] = {
-            "summary": self.coordinator.heat_summary,
+            "summary": self.coordinator.public_heat_summary,
+            "heating_controls": public_heating_controls(self.coordinator.heating_controls),
+            "advisor_revision": getattr(self.coordinator, "advisor_revision", None),
             "supply_summary": self.coordinator.supply_summary,
-            "recent_events": list(islice(reversed(self.coordinator.timeline), 15)),
+            "recent_events": list(islice(reversed(self.coordinator.public_timeline), 15)),
             "active_zones": snapshot.get("active_zones"),
             "unknown_zones": snapshot.get("unknown_zones"),
             "control_mode": snapshot.get("control_mode"),
         }
+        if self.coordinator.heating_reminder is not None:
+            attributes["heating_reminder"] = self.coordinator.heating_reminder
         decision = self.coordinator.heat_decision
         if decision is not None:
             attributes["decision"] = decision.decision
@@ -439,6 +444,8 @@ class LastBurnDurationSensor(_SystemDiagnosticSensor):
             "burning": burner.get("burning"),
             "quality": burner.get("quality"),
             "current_duration": burner.get("current_duration"),
+            "heating_started_at": burner.get("heating_started_at"),
+            "heating_valid_until": burner.get("heating_valid_until"),
             "runtime_24h": burner.get("runtime_24h"),
             "short_cycles_24h": burner.get("short_cycles_24h"),
         }
@@ -449,13 +456,62 @@ class LastBurnDurationSensor(_SystemDiagnosticSensor):
 # ---------------------------------------------------------------------------
 
 
-class DominantZoneCombinationSensor(ClimatePilotEntity, SensorEntity):
-    """Which rooms demanded heat together for most of the window.
+def _current_combination(coordinator: ClimatePilotCoordinator) -> str:
+    """Classify current requests independently of the historical demand list."""
+    requests = [zone_request(zone) for zone in coordinator.zones.values()]
+    active = requests.count(True)
+    if active >= 2:
+        return "multi"
+    if not requests or None in requests:
+        return "unknown"
+    return "single" if active else COMBINATION_NONE
 
-    Deliberately **not** a diagnostic entity: "the living room and the master
-    bedroom are the pair that runs this house" is an everyday insight, and a
-    diagnostic category hides it behind the entity filter on the dashboard.
-    """
+
+def _dominant_combination(coordinator: ClimatePilotCoordinator) -> str | None:
+    report = coordinator.combinations
+    if report is None:
+        return None
+    if report.dominant_key == COMBINATION_NONE:
+        return COMBINATION_NONE if coordinator.combination_coverage_complete else "unknown"
+    for group in report.stats:
+        if group.key == report.dominant_key and group.zone_ids:
+            return "multi" if len(group.zone_ids) > 1 else "single"
+    return "unknown"
+
+
+def _combination_attributes(coordinator: ClimatePilotCoordinator) -> dict[str, Any]:
+    """Keep the original totals. No named keys or per-group arrays are public."""
+    report = coordinator.combinations
+    if report is None:
+        return {"evaluated": False}
+    details = {
+        "evaluated": True,
+        "dominant_key": _dominant_combination(coordinator),
+        "dominant_share": round(report.dominant_share, 4),
+        "dominant_threshold": round(report.dominant_threshold, 4),
+        "has_dominant_mode": report.has_dominant_mode,
+        "current_key": _current_combination(coordinator),
+        "current_seconds": round(report.current_seconds, 1),
+        "distinct_count": report.distinct_count,
+        "total_groups": report.total_groups,
+        "total_demand_seconds": round(report.total_demand_seconds, 1),
+        "coverage_complete": coordinator.combination_coverage_complete,
+    }
+    if not details["coverage_complete"]:
+        note = (
+            "未记录到明确请求"
+            if report.dominant_key == COMBINATION_NONE
+            else "仅统计已观测到的请求"
+        )
+        details["coverage_note"] = f"请求覆盖不足 · {note}"
+    return details
+
+
+class DominantZoneCombinationSensor(ClimatePilotEntity, SensorEntity):
+    """The size class of the most frequent observed demand combination."""
+
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = COMBINATION_CLASSES
 
     def __init__(self, coordinator: ClimatePilotCoordinator) -> None:
         super().__init__(coordinator, "dominant_zone_combination")
@@ -463,40 +519,11 @@ class DominantZoneCombinationSensor(ClimatePilotEntity, SensorEntity):
 
     @property
     def native_value(self) -> str | None:
-        """The combination key, e.g. ``living_room+master_bedroom``.
-
-        ``none`` is a real answer here (``const.COMBINATION_NONE``): it means the
-        window held no heating demand at all.  ``None`` is reserved for "there is
-        no report yet", which is a different claim.
-        """
-        report = self.coordinator.combinations
-        return None if report is None else report.dominant_key
+        return _dominant_combination(self.coordinator)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        """Explain the ranking behind the key (design doc 10.3).
-
-        ``dominant_threshold`` / ``has_dominant_mode`` are read out of the
-        engine's own export rather than off the report object: they are *why*
-        the key should be trusted, so they belong to the explanation, and
-        ``as_dict()`` is the frozen surface for explanations.
-        """
-        report = self.coordinator.combinations
-        if report is None:
-            return {"evaluated": False}
-        detail = report.as_dict()
-        return {
-            "evaluated": True,
-            "dominant_share": round(report.dominant_share, 4),
-            "dominant_threshold": detail.get("dominant_threshold"),
-            # False means the demand time is spread over several patterns; the
-            # key is still the leader, but it is not "the" combination.
-            "has_dominant_mode": detail.get("has_dominant_mode"),
-            "current_key": report.current_key,
-            "current_seconds": round(report.current_seconds, 1),
-            "distinct_count": report.distinct_count,
-            "total_demand_seconds": round(report.total_demand_seconds, 1),
-        }
+        return _combination_attributes(self.coordinator)
 
 
 class ZoneCombinationCountSensor(ClimatePilotEntity, SensorEntity):
@@ -520,17 +547,7 @@ class ZoneCombinationCountSensor(ClimatePilotEntity, SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        report = self.coordinator.combinations
-        if report is None:
-            return {"evaluated": False}
-        return {
-            "evaluated": True,
-            "dominant_key": report.dominant_key,
-            # Groups in ``stats``, which - unlike ``distinct_count`` - includes
-            # the empty (no-demand) set.
-            "total_groups": report.as_dict().get("total_groups"),
-            "combinations": [stat.key for stat in report.stats],
-        }
+        return _combination_attributes(self.coordinator)
 
 
 class Combinations24hSensor(_SystemDiagnosticSensor):
@@ -538,8 +555,7 @@ class Combinations24hSensor(_SystemDiagnosticSensor):
 
     The state is *demand time*, not the combination count: ``zone_combination_count``
     already publishes the count, and two entities repeating one number is noise
-    on a dashboard.  Demand time is the quantity that graphs and can back a
-    statistic, while the full breakdown lives in the attributes.
+    on a dashboard. Demand time can back a duration statistic.
     """
 
     _attr_device_class = SensorDeviceClass.DURATION
@@ -558,17 +574,11 @@ class Combinations24hSensor(_SystemDiagnosticSensor):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        """Carry the whole report, plus the same figure in minutes.
-
-        The engine's ``as_dict()`` ships verbatim so the entity and the
-        diagnostics export can never disagree about what was measured.  The
-        minutes copy saves every user (and every template) the division.
-        """
+        """Show the aggregate report and the duration in minutes."""
         report = self.coordinator.combinations
         if report is None:
             return {"evaluated": False}
-        attributes = dict(report.as_dict())
-        attributes["evaluated"] = True
+        attributes = _combination_attributes(self.coordinator)
         attributes["total_demand_minutes"] = round(report.total_demand_seconds / 60.0, 1)
         attributes["window_seconds"] = DEFAULT_COMBINATION_WINDOW
         return attributes
@@ -952,6 +962,7 @@ class EffectiveSetpointSensor(ClimatePilotZoneEntity, SensorEntity):
         """Explain the value (design doc 10.3)."""
         decision = self.coordinator.zone_decisions.get(self._zone_id)
         attributes: dict[str, Any] = {
+            "zone_id": self._zone_id,
             "summary": self.coordinator.zone_summary(self._zone_id),
             "hvac_mode": self.zone.hvac_mode,
             "actual_setpoint": self.zone.actual_setpoint,
@@ -1080,18 +1091,17 @@ class ComfortVerdictSensor(ClimatePilotZoneEntity, SensorEntity):
         *not* broken - it is simply unmeasured, which is exactly what the
         ``unknown`` state (and its translation) exists to say.
         """
-        verdict = self.coordinator.comfort.get(self._zone_id)
-        if verdict is None or verdict.verdict not in COMFORT_VERDICTS:
+        verdict = self.public_comfort
+        if verdict is None or verdict["verdict"] not in COMFORT_VERDICTS:
             return COMFORT_UNKNOWN
-        return verdict.verdict
+        return verdict["verdict"]
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        """Ship the engine's full verdict so the number panel is explainable."""
-        verdict = self.coordinator.comfort.get(self._zone_id)
-        if verdict is None:
+        """Explain this room's verdict with its own observations."""
+        attributes = self.public_comfort
+        if attributes is None:
             return {"evaluated": False}
-        attributes = dict(verdict.as_dict())
         attributes["hvac_mode"] = self.zone.hvac_mode
         attributes["evaluated"] = True
         return attributes
@@ -1113,23 +1123,25 @@ class ComfortAdviceSensor(ClimatePilotZoneEntity, SensorEntity):
         self._attr_translation_key = "comfort_advice"
 
     @property
-    def native_value(self) -> str:
+    def native_value(self) -> str | None:
         """The advice code, or ``none`` when there is nothing to advise."""
-        verdict = self.coordinator.comfort.get(self._zone_id)
-        if verdict is None or verdict.advice not in COMFORT_ADVICE:
+        if not self.coordinator.comfort_source_trusted(self._zone_id):
+            return None
+        verdict = self.public_comfort
+        if verdict is None or verdict["advice"] not in COMFORT_ADVICE:
             return ADVICE_NONE
-        return verdict.advice
+        return verdict["advice"]
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        verdict = self.coordinator.comfort.get(self._zone_id)
+        verdict = self.public_comfort
         if verdict is None:
             return {"evaluated": False}
         return {
             "evaluated": True,
-            "verdict": verdict.verdict,
-            "average_deviation": round(verdict.average_deviation, 2),
-            "reason_codes": list(verdict.reason_codes),
+            "verdict": verdict["verdict"],
+            "average_deviation": round(verdict["average_deviation"], 2),
+            "reason_codes": verdict["reason_codes"],
         }
 
 

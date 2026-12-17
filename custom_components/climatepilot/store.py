@@ -73,6 +73,7 @@ class ClimatePilotStore(Store[dict[str, Any]]):
             f"{STORAGE_KEY_PREFIX}.{system_id}",
         )
         self.system_id = system_id
+        self.load_failed = False
 
     async def async_load(self) -> dict[str, Any]:
         """Load the persisted payload, or ``{}`` when there is nothing usable.
@@ -87,9 +88,11 @@ class ClimatePilotStore(Store[dict[str, Any]]):
         Every rejection is logged at ERROR level so a silent cold start cannot
         hide a real storage problem.
         """
+        self.load_failed = False
         try:
             raw = await super().async_load()
         except StoreDataInvalid as err:
+            self.load_failed = True
             _LOGGER.error(
                 "climatepilot: %s could not be read (%s); starting without restored state",
                 self.key,
@@ -97,6 +100,7 @@ class ClimatePilotStore(Store[dict[str, Any]]):
             )
             return {}
         except Exception:
+            self.load_failed = True
             _LOGGER.exception(
                 "climatepilot: failed to read %s; starting without restored state",
                 self.key,
@@ -106,6 +110,7 @@ class ClimatePilotStore(Store[dict[str, Any]]):
         if raw is None:
             return {}
         if not isinstance(raw, dict):
+            self.load_failed = True
             _LOGGER.error(
                 "climatepilot: %s holds %s, expected an object; ignoring it",
                 self.key,

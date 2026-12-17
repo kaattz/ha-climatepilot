@@ -359,6 +359,23 @@ def test_boiler_accepts_optional_sensors() -> None:
     assert flow._config["return_temp_entity"] is None
 
 
+def test_boiler_separates_burner_roles_and_confirms_new_selection_on_finish() -> None:
+    hass = build_hass()
+    hass.add_sensor("sensor.burner", "off")
+    hass.add_sensor("sensor.water", "off")
+    flow = make_flow(hass)
+    data = {CONF_BOILER_ENTITY: BOILER, "burner_state_entity": "sensor.burner"}
+    key = "dhw_burner_state_entity"
+    result = run(submit(flow, cf.STEP_BOILER, {**data, key: "sensor.burner"}))
+    assert result["errors"] == {key: "duplicate_burner"}
+    result = run(submit(flow, cf.STEP_BOILER, {**data, key: "sensor.water"}))
+    expect_form(result, cf.STEP_VERIFY)
+    assert "burner_confirmation" not in flow._config
+    options = flow._create_entry()["options"]
+    assert options[key] == "sensor.water"
+    assert options["burner_confirmation"]["burner_state_entity"] == "sensor.burner"
+
+
 def test_boiler_form_has_no_supply_temp_entity_field() -> None:
     """The ``supply_temp_entity`` field was removed; it never did anything.
 

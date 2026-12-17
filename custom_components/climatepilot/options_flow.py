@@ -18,17 +18,24 @@ import logging
 import re
 from collections.abc import Mapping
 from copy import deepcopy
+from datetime import UTC, datetime
 from datetime import time as dt_time
 from typing import Any, Final
 
 import voluptuous as vol
 from homeassistant.components.climate.const import ATTR_HVAC_MODES
-from homeassistant.config_entries import ConfigFlowResult, OptionsFlowWithReload
+from homeassistant.components.weather import WeatherEntityFeature
+from homeassistant.config_entries import ConfigEntryState, ConfigFlowResult, OptionsFlowWithReload
+from homeassistant.const import ATTR_SUPPORTED_FEATURES
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import selector
 
 from .const import (
+    CIRCUIT_HEATING,
     CONF_BOILER_ENTITY,
+    CONF_BURNER_CIRCUIT,
+    CONF_BURNER_CONFIRMATION,
+    CONF_BURNER_CONFIRMED,
     CONF_BURNER_STATE_ENTITY,
     CONF_CONDENSING_RETURN_C,
     CONF_CONTROL_MODE,
@@ -37,7 +44,9 @@ from .const import (
     CONF_DELTA_T_HEALTHY_MAX,
     CONF_DELTA_T_HEALTHY_MIN,
     CONF_DELTA_T_WINDOW_SECONDS,
+    CONF_DHW_BURNER_STATE_ENTITY,
     CONF_GAS_METER_ENTITY,
+    CONF_HEATING_REMINDER_WEATHER_ENTITY,
     CONF_OUTDOOR_STALE_MINUTES,
     CONF_OUTDOOR_TEMP_ENTITY,
     CONF_PERIODIC_AUDIT,
@@ -171,8 +180,9 @@ VERIFY_KEYS: Final = (
 #: nothing ever read it, because the supply temperature comes from the boiler
 #: climate entity's own ``temperature`` attribute. A field that accepts a value
 #: and silently ignores it invites the user to believe they configured something.
+BURNER_KEYS: Final = (CONF_BURNER_STATE_ENTITY, CONF_DHW_BURNER_STATE_ENTITY)
 BOILER_SENSOR_KEYS: Final = (
-    CONF_BURNER_STATE_ENTITY,
+    *BURNER_KEYS,
     CONF_RETURN_TEMP_ENTITY,
     CONF_SUPPLY_PROBE_ENTITY,
 )
@@ -180,9 +190,7 @@ BOILER_SENSOR_KEYS: Final = (
 #: The subset of :data:`BOILER_SENSOR_KEYS` that is a temperature reading, and
 #: therefore gets a ``device_class: temperature`` selector rather than a generic
 #: sensor one. Derived, never restated, so the two cannot drift.
-BOILER_TEMPERATURE_KEYS: Final = tuple(
-    key for key in BOILER_SENSOR_KEYS if key != CONF_BURNER_STATE_ENTITY
-)
+BOILER_TEMPERATURE_KEYS: Final = tuple(key for key in BOILER_SENSOR_KEYS if key not in BURNER_KEYS)
 
 #: The V0.3 external strap-on probe pair (docs/INTERFACES_V0.3.md section 4.5).
 #: Both are optional; an installation without them is fully supported and simply
@@ -371,6 +379,98 @@ def _as_float(value: Any) -> float | None:
 # ---------------------------------------------------------------------------
 # Entity validation helpers
 # ---------------------------------------------------------------------------
+def burner_errors(
+    hass: HomeAssistant, config: Mapping[str, Any], original: Mapping[str, Any]
+) -> dict[str, str]:
+    """Validate new state sensors without breaking offline legacy bindings."""
+    heating = config.get(CONF_BURNER_STATE_ENTITY)
+    if heating and heating == config.get(CONF_DHW_BURNER_STATE_ENTITY):
+        return {CONF_DHW_BURNER_STATE_ENTITY: "duplicate_burner"}
+    for key in BURNER_KEYS:
+        entity = config.get(key)
+        if (
+            entity
+            and entity != original.get(key)
+            and (
+                not isinstance(entity, str)
+                or not entity.startswith("sensor.")
+                or hass.states.get(entity) is None
+            )
+        ):
+            return {key: "invalid_burner"}
+    if (
+        config.get(CONF_BURNER_CONFIRMED)
+        and heating
+        and config.get(CONF_BURNER_CIRCUIT, CIRCUIT_HEATING) != CIRCUIT_HEATING
+    ):
+        return {CONF_BURNER_CONFIRMED: "wrong_circuit"}
+    return {}
+
+
+def _burner_binding(config: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        CONF_BOILER_ENTITY: config.get(CONF_BOILER_ENTITY),
+        CONF_BURNER_STATE_ENTITY: config.get(CONF_BURNER_STATE_ENTITY),
+        CONF_BURNER_CIRCUIT: config.get(CONF_BURNER_CIRCUIT, CIRCUIT_HEATING),
+    }
+
+
+def burner_confirmed_at(config: Mapping[str, Any]) -> datetime | None:
+    """Only an explicit, timestamped confirmation for this exact circuit is evidence."""
+    saved = config.get(CONF_BURNER_CONFIRMATION)
+    binding = _burner_binding(config)
+    if (
+        not isinstance(saved, Mapping)
+        or not all(binding.values())
+        or binding[CONF_BURNER_CIRCUIT] != CIRCUIT_HEATING
+        or any(saved.get(key) != value for key, value in binding.items())
+        or config.get(CONF_BURNER_STATE_ENTITY) == config.get(CONF_DHW_BURNER_STATE_ENTITY)
+    ):
+        return None
+    try:
+        instant = datetime.fromisoformat(saved.get("confirmed_at"))
+    except (TypeError, ValueError):
+        return None
+    return instant.astimezone(UTC) if instant.tzinfo is not None else None
+
+
+def update_burner_confirmation(original: Mapping[str, Any], options: dict[str, Any]) -> None:
+    """Record a new selection or explicit opt-in. Never carry a grant across bindings."""
+    checked = options.pop(CONF_BURNER_CONFIRMED, None)
+    binding = _burner_binding(options)
+    changed = binding != _burner_binding(original)
+    was_confirmed = burner_confirmed_at(original) is not None
+    if not changed and (checked is None or checked == was_confirmed):
+        return
+    selected = binding[CONF_BURNER_STATE_ENTITY] != original.get(CONF_BURNER_STATE_ENTITY)
+    if (
+        all(binding.values())
+        and binding[CONF_BURNER_CIRCUIT] == CIRCUIT_HEATING
+        and (selected or (checked is True and not changed))
+    ):
+        options[CONF_BURNER_CONFIRMATION] = {
+            **binding,
+            "confirmed_at": datetime.now(UTC).isoformat(),
+        }
+    elif CONF_BURNER_CONFIRMATION in options:
+        # An options override must also mask an old record in entry.data.
+        options[CONF_BURNER_CONFIRMATION] = None
+
+
+def supports_daily_forecast(hass: HomeAssistant, entity_id: str) -> bool:
+    """Check the selected entity's capability without fetching a forecast."""
+    if not isinstance(entity_id, str) or not entity_id.startswith("weather."):
+        return False
+    state = hass.states.get(entity_id)
+    features = state.attributes.get(ATTR_SUPPORTED_FEATURES) if state else None
+    return (
+        isinstance(features, int)
+        and not isinstance(features, bool)
+        and features > 0
+        and bool(features & WeatherEntityFeature.FORECAST_DAILY)
+    )
+
+
 def error_key_for_climate(hass: HomeAssistant, entity_id: str) -> str | None:
     """Return an error key when ``entity_id`` cannot be used as a heat source."""
     state = hass.states.get(entity_id)
@@ -552,7 +652,7 @@ def default_weather_mode(config: Mapping[str, Any]) -> str:
     return WEATHER_MODE_APPLY if all(config.get(k) for k in VERIFY_KEYS) else WEATHER_MODE_SUGGEST
 
 
-class _FeedbackSelector(selector.BooleanSelector):
+class _StrictBooleanSelector(selector.BooleanSelector):
     """Reject malformed input before HA can coerce a string like 'false' to True."""
 
     def __call__(self, data: Any) -> bool:
@@ -665,12 +765,9 @@ def boiler_schema(config: Mapping[str, Any]) -> vol.Schema:
         }
     fields: dict[Any, Any] = {vol.Required(CONF_BOILER_ENTITY, **boiler_kwargs): climate_selector()}
 
-    # The burner sensor is not a temperature reading, so it gets a plain sensor
-    # selector; every other role is a °C probe.
-    marker, field = _optional_entity_field(
-        CONF_BURNER_STATE_ENTITY, config.get(CONF_BURNER_STATE_ENTITY), sensor_selector()
-    )
-    fields[marker] = field
+    for key in BURNER_KEYS:
+        marker, field = _optional_entity_field(key, config.get(key), sensor_selector())
+        fields[marker] = field
 
     for key in BOILER_TEMPERATURE_KEYS:
         marker, field = _optional_entity_field(
@@ -956,6 +1053,18 @@ def zone_detail_schema(zone: Mapping[str, Any]) -> vol.Schema:
 
 def heat_source_schema(config: Mapping[str, Any]) -> vol.Schema:
     """Shared heat-source bindings, curve, feedback and verification fields."""
+    reminder_key, reminder_field = _optional_entity_field(
+        CONF_HEATING_REMINDER_WEATHER_ENTITY,
+        config.get(CONF_HEATING_REMINDER_WEATHER_ENTITY),
+        selector.EntitySelector(
+            selector.EntitySelectorConfig(
+                filter=selector.EntityFilterSelectorConfig(
+                    domain="weather",
+                    supported_features=["weather.WeatherEntityFeature.FORECAST_DAILY"],
+                )
+            )
+        ),
+    )
     feedback = config.get(CONF_WEATHER_FEEDBACK_ENABLED, LEGACY_WEATHER_FEEDBACK_ENABLED)
     max_trim = config.get(CONF_WEATHER_FEEDBACK_MAX_TRIM, DEFAULT_WEATHER_FEEDBACK_MAX_TRIM)
     trim_key, trim_field = number_field(
@@ -971,13 +1080,18 @@ def heat_source_schema(config: Mapping[str, Any]) -> vol.Schema:
     return vol.Schema(
         {
             **boiler_schema(config).schema,
+            vol.Required(
+                CONF_BURNER_CONFIRMED,
+                default=config.get(CONF_BURNER_CONFIRMED, burner_confirmed_at(config) is not None),
+            ): _StrictBooleanSelector(),
             **outdoor_schema(config).schema,
+            reminder_key: reminder_field,
             vol.Required(
                 CONF_WEATHER_MODE,
                 default=config.get(CONF_WEATHER_MODE) or default_weather_mode(config),
             ): weather_mode_selector(),
             **curve_schema(config).schema,
-            vol.Required(CONF_WEATHER_FEEDBACK_ENABLED, default=feedback): _FeedbackSelector(),
+            vol.Required(CONF_WEATHER_FEEDBACK_ENABLED, default=feedback): _StrictBooleanSelector(),
             trim_key: trim_field,
             **verify_schema(config).schema,
         }
@@ -990,14 +1104,16 @@ def heat_source_schema(config: Mapping[str, Any]) -> vol.Schema:
 class ClimatePilotOptionsFlow(OptionsFlowWithReload):
     """Edit rooms, strategies, heat source and diagnostics of the one entry.
 
-    ``OptionsFlowWithReload`` (with the default ``automatic_reload = True``)
-    makes Home Assistant reload the entry whenever the saved options actually
-    change, so ``__init__.py`` must not register an update listener.
+    A loaded entry is saved and reloaded under the panel's switch lock. An
+    unloaded entry still uses the standard Home Assistant options flow.
     """
 
     def __init__(self) -> None:
         """Initialise per-run scratch state (no hass access is possible here)."""
         self._working: dict[str, Any] | None = None
+        self._original: dict[str, Any] = {}
+        self._revision = ""
+        self._retry_busy = False
         self._zone_id: str | None = None
 
     # -- configuration access ------------------------------------------
@@ -1010,13 +1126,72 @@ class ClimatePilotOptionsFlow(OptionsFlowWithReload):
         """
         if self._working is None:
             entry = self.config_entry
-            self._working = deepcopy({**dict(entry.data), **dict(entry.options)})
+            self._original = {**entry.data, **entry.options}
+            self._revision = entry.modified_at.isoformat()
+            self._working = deepcopy(self._original)
         return self._working
 
-    def _save(self) -> ConfigFlowResult:
-        """Persist the whole merged configuration into ``entry.options``."""
-        assert self._working is not None
-        return self.async_create_entry(title="", data=deepcopy(self._working))
+    def _refresh_draft(self) -> bool:
+        """Keep edits to unchanged fields. Require review for concurrent edits."""
+        entry = self.config_entry
+        latest = {**entry.data, **entry.options}
+        changed = {
+            key
+            for key in latest.keys() | self._original.keys()
+            if latest.get(key) != self._original.get(key)
+        }
+        draft = self.config
+        if (
+            _burner_binding(latest) != _burner_binding(self._original)
+            or CONF_BURNER_CONFIRMATION in changed
+        ):
+            draft.pop(CONF_BURNER_CONFIRMED, None)
+            # A check in the draft belongs to the device shown on that form.
+            if CONF_BOILER_ENTITY in changed or draft.get(CONF_BOILER_ENTITY) != latest.get(
+                CONF_BOILER_ENTITY
+            ):
+                changed.update(VERIFY_KEYS)
+            changed.update(_burner_binding(latest))
+        for key in changed:
+            if key in latest:
+                draft[key] = deepcopy(latest[key])
+            else:
+                draft.pop(key, None)
+        self._original = latest
+        self._revision = entry.modified_at.isoformat()
+        return self._retry_busy and changed == {CONF_CONTROL_MODE}
+
+    async def _save(self, step: str) -> ConfigFlowResult:
+        """Do not allow a settings reload to interrupt a heating switch."""
+        from .panel_settings import async_save_options, heating_busy
+
+        entry = self.config_entry
+        failure = None
+        stale = self._revision != entry.modified_at.isoformat()
+        if entry.state is not ConfigEntryState.NOT_LOADED and heating_busy(self.hass, entry.entry_id):
+            failure = "busy"
+        elif (
+            stale
+            and (self._retry_busy or entry.state is ConfigEntryState.NOT_LOADED)
+            and not self._refresh_draft()
+        ):
+            failure = "revision_conflict"
+        if not failure:
+            options = deepcopy(self.config)
+            update_burner_confirmation(self._original, options)
+            if entry.state is ConfigEntryState.NOT_LOADED:
+                return self.async_create_entry(title="", data=options)
+            error = await async_save_options(self.hass, entry, self._revision, options)
+            if error is None:
+                # The HA options manager skips its own update/reload for data=None.
+                return self.async_create_entry(title="", data=None)  # type: ignore[arg-type]
+            failure = error[0]
+            if failure == "revision_conflict":
+                self._refresh_draft()
+        self._retry_busy = failure == "busy"
+        form = await getattr(self, f"async_step_{step}")()
+        form["errors"] = {"base": failure}
+        return form
 
     # -- menu ----------------------------------------------------------
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
@@ -1034,7 +1209,7 @@ class ClimatePilotOptionsFlow(OptionsFlowWithReload):
             errors = zone_selection_errors(self.hass, selected, config.get(CONF_BOILER_ENTITY))
             if not errors:
                 self._replace_zones(selected)
-                return self._save()
+                return await self._save(STEP_ZONES)
 
         current = zone_entity_ids(config)
         schema = vol.Schema(
@@ -1130,7 +1305,7 @@ class ClimatePilotOptionsFlow(OptionsFlowWithReload):
                         CONF_ZONE_AUX_LOAD: bool(user_input[CONF_ZONE_AUX_LOAD]),
                     }
                 )
-                return self._save()
+                return await self._save(STEP_ZONE_DETAIL)
 
         return self.async_show_form(
             step_id=STEP_ZONE_DETAIL,
@@ -1156,7 +1331,7 @@ class ClimatePilotOptionsFlow(OptionsFlowWithReload):
                 errors[CONF_ZONE_SLOTS] = "invalid_schedule"
             else:
                 zone[CONF_ZONE_SCHEDULE] = schedule_config(slots)
-                return self._save()
+                return await self._save(STEP_SCHEDULE)
 
         current = zone_schedule_text(zone)
         schema = vol.Schema(
@@ -1201,26 +1376,37 @@ class ClimatePilotOptionsFlow(OptionsFlowWithReload):
                 errors[CONF_WEATHER_FEEDBACK_MAX_TRIM] = "invalid_feedback"
             if boiler_error:
                 errors[CONF_BOILER_ENTITY] = boiler_error
+            errors.update(burner_errors(self.hass, {**config, **user_input}, self._original))
             if curve_error:
                 errors["base"] = curve_error
 
             outdoor = user_input.get(CONF_OUTDOOR_TEMP_ENTITY) or None
             if outdoor is not None and self.hass.states.get(outdoor) is None:
                 errors[CONF_OUTDOOR_TEMP_ENTITY] = "outdoor_not_found"
+            reminder = user_input.get(CONF_HEATING_REMINDER_WEATHER_ENTITY) or None
+            if (
+                reminder is not None
+                and reminder != config.get(CONF_HEATING_REMINDER_WEATHER_ENTITY)
+                and not supports_daily_forecast(self.hass, reminder)
+            ):
+                errors[CONF_HEATING_REMINDER_WEATHER_ENTITY] = "invalid_reminder_weather"
 
             if not errors:
+                same_boiler = boiler == config.get(CONF_BOILER_ENTITY)
                 config[CONF_BOILER_ENTITY] = boiler
+                config[CONF_BURNER_CONFIRMED] = same_boiler and user_input.get(CONF_BURNER_CONFIRMED)
                 for key in BOILER_SENSOR_KEYS:
                     config[key] = user_input.get(key) or None
                 config[CONF_OUTDOOR_TEMP_ENTITY] = outdoor
+                config[CONF_HEATING_REMINDER_WEATHER_ENTITY] = reminder
                 config[CONF_OUTDOOR_STALE_MINUTES] = float(user_input[CONF_OUTDOOR_STALE_MINUTES])
                 config[CONF_WEATHER_MODE] = str(user_input[CONF_WEATHER_MODE])
                 config[CONF_WEATHER_FEEDBACK_ENABLED] = enabled
                 config[CONF_WEATHER_FEEDBACK_MAX_TRIM] = trim
                 config[CONF_WEATHER_CURVE] = curve
                 for key in VERIFY_KEYS:
-                    config[key] = bool(user_input.get(key, False))
-                return self._save()
+                    config[key] = same_boiler and bool(user_input.get(key, False))
+                return await self._save(STEP_HEAT_SOURCE)
 
         schema = heat_source_schema(config)
         return self.async_show_form(step_id=STEP_HEAT_SOURCE, data_schema=schema, errors=errors)
@@ -1242,7 +1428,7 @@ class ClimatePilotOptionsFlow(OptionsFlowWithReload):
                     errors={"base": error},
                 )
             config.update(candidate)
-            return self._save()
+            return await self._save(STEP_PROBES)
 
         return self.async_show_form(step_id=STEP_PROBES, data_schema=probes_schema(config))
 
@@ -1256,7 +1442,7 @@ class ClimatePilotOptionsFlow(OptionsFlowWithReload):
             config[CONF_SHORT_CYCLE_SECONDS] = float(user_input[CONF_SHORT_CYCLE_SECONDS])
             config[CONF_STARTUP_GRACE] = float(user_input[CONF_STARTUP_GRACE])
             config[CONF_PERIODIC_AUDIT] = float(user_input[CONF_PERIODIC_AUDIT])
-            return self._save()
+            return await self._save(STEP_DIAGNOSTICS)
 
         return self.async_show_form(
             step_id=STEP_DIAGNOSTICS, data_schema=diagnostics_schema(config)
@@ -1278,7 +1464,7 @@ class ClimatePilotOptionsFlow(OptionsFlowWithReload):
             config[CONF_DEGREE_DAY_BASE_C] = float(
                 user_input.get(CONF_DEGREE_DAY_BASE_C, DEFAULT_DEGREE_DAY_BASE_C)
             )
-            return self._save()
+            return await self._save(STEP_ENERGY)
 
         return self.async_show_form(step_id=STEP_ENERGY, data_schema=energy_schema(config))
 

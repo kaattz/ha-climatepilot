@@ -41,6 +41,16 @@ const css = `
   .bar { height: 46px }
   #menu { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 50%; color: var(--icon); margin-left: -10px }
   .bar > svg { color: var(--amber); width: 20px; height: 20px }
+  .power,.power-unknown { margin-left: auto; flex: none; font-size: 12px; color: var(--muted) }
+  .power { display: flex; align-items: center; gap: 7px; min-height: 34px; margin-block: -4px; border-radius: 8px }
+  .power span { display: flex; width: 34px; height: 20px; padding: 3px; border-radius: 10px; background: var(--muted) }
+  .power span::before { content: ""; width: 14px; border-radius: 50%; background: var(--surface) }
+  .power[aria-checked=true] span { justify-content: end; background: var(--amber) }
+  .power[aria-disabled=true] { cursor: default; opacity: .6 }
+  #whole { font-weight: 600; color: var(--ink) }
+  #whole:not([hidden]) + #settings { margin-left: 3px }
+  #heating-note { padding: 0 12px 6px; text-align: center; overflow-wrap: anywhere; font-size: 12px; color: var(--muted) }
+  #heating-note.error { color: var(--ink); font-weight: 600 }
   main { padding-block: 10px; display: grid; gap: 10px }
   .top,.rooms,.metrics,.tiles { display: grid; gap: 10px }
   .top { grid-template-columns: minmax(0, 43fr) minmax(0, 56fr) }
@@ -59,6 +69,11 @@ const css = `
   .headline h3 { font-size: 16px; line-height: 1.35 }
   .supply { display: block; margin-top: 2px; color: var(--muted); font-size: 12px; line-height: 1.4; overflow-wrap: anywhere }
   .supply b,.zone strong,.stats b { color: var(--ink) }
+  .heating-reminder { margin-block: 7px; padding: 7px 10px; background: var(--soft);
+    color: var(--muted); font-size: 12px; line-height: 1.55; border-radius: 9px }
+  .heating-reminder.suggest { background: var(--warm); color: var(--ink) }
+  .heating-reminder strong { display: block; font-size: 13px }
+  .heating-reminder span { display: inline-block }
   .zone { width: 100%; min-height: 25px; padding: 2px; border-radius: 8px; overflow-wrap: anywhere }
   .zone strong { min-width: 16%; max-width: 33%; font-size: 13px }
   .zone small { color: var(--muted); flex: 1; font-size: 12px }
@@ -102,8 +117,21 @@ const css = `
   .metrics button { display: flex; justify-content: space-between; gap: 10px; width: 100%; padding-block: 10px; border-bottom: 1px solid var(--line) }
   .metrics span { color: var(--muted); font-size: 12px; overflow-wrap: anywhere }
   .metrics b { text-align: end; overflow-wrap: anywhere }
-  .bins { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-block: 10px }
-  .bins span { white-space: nowrap }
+  .room summary::after { content: "⌄"; font-weight: 700 }
+  .room details[open] summary::after { content: "⌃" }
+  .room details p { margin: 0 4px 6px; font-size: 12px }
+  .room .stats { font-weight: 400 }
+  .advisor { background: var(--strip); padding: 6px 10px; margin: 6px 0; border-radius: 9px; font-size: 12px }
+  .advisor b { margin-right: 8px; font-size: 13px }
+  .report { border-top: 1px solid var(--line); margin-top: 10px; overflow-wrap: anywhere }
+  .report summary { padding-top: 10px }
+  .daily-row,.finding,.window { padding-block: 10px; font-size: 12px; line-height: 1.65 }
+  .daily-row + .daily-row,.finding + .finding,.window { border-top: 1px solid var(--line) }
+  .daily-row > strong,.finding strong,.window strong { font-size: 13px }
+  .daily-row .totals,.window .totals { display: flex; flex-wrap: wrap; gap: 2px 18px; margin-block: 4px; color: var(--muted) }
+  .daily-room { display: flex; flex-wrap: wrap; gap: 2px 14px; padding-block: 2px }
+  .daily-room strong { min-width: min(9em,100%) }
+  .daily-room span:last-child { color: var(--muted) }
   @media (hover:hover) {
     .tile:enabled:hover { border-color: var(--time) }
     #menu:hover,.zone:enabled:hover,.metrics button:enabled:hover { background: var(--soft) }
@@ -142,6 +170,9 @@ const css = `
     .stats { min-height: 32px }
   }
   @container pilot (max-width: 490px) {
+    #whole:not([hidden]) + #settings span { display: none }
+    #whole:not([hidden]) + #settings svg { display: block }
+    .power { min-height: 40px; margin-block: -7px }
     .tile { padding: 7px; gap: 6px }
     .zone { gap: 6px }
     .badge { padding-inline: 7px }
@@ -216,58 +247,89 @@ function roomSymbol(title) {
   return /卧|bedroom/i.test(title) ? "bed" : /客厅|living/i.test(title) ? "sofa" : "room";
 }
 
-function room(hass, id, key) {
+const phases = {idle:"", starting:"正在开启，等待回读", stopping:"正在关闭，等待回读",
+  overrun:"等待水泵余转", error:"操作未完成，请核对设备状态"};
+
+function heatingRejection(error) {
+  // Command errors can outlive room permissions. Cache only public prompts.
+  if (error?.code === "busy") return "正在处理采暖操作，请稍后重试";
+  if (error?.code === "multiple_entries") return "存在多个采暖系统，请检查配置";
+  if (["no_entry", "invalid_zone", "revision_conflict"].includes(error?.code) ||
+      error?.message === "配置已变更") return "配置已变更，请刷新后重试";
+  if (error?.code !== "heating_failed") return phases.error;
+  const message = String(error.message);
+  if (message.endsWith("不可用或不支持采暖开关")) return "设备不可用或不支持采暖开关";
+  return ["启动保护中 · 请稍后重试", "请先完成热源与最小流量核验", "锅炉已由外部开启 · 请先核对原主控",
+    "没有可恢复的房间 · 请单独开启房间", "存在离线或状态未知的房间 · 未改变房间记忆",
+    "状态已变化或操作未完成 · 请刷新后重试", "请检查房间配置", "采暖系统正在加载 · 请稍后重试",
+    "采暖开关操作尚未完成 · 请稍后重试"].includes(message) ? message : phases.error;
+}
+
+function heatingControls(hass) {
+  if (!hass.user?.is_admin) return null;
+  const c = entity(hass.states, "sensor.cp_heating_state").attrs.heating_controls;
+  return c && typeof c.entry_id === "string" && c.entry_id && typeof c.revision === "string" && c.revision &&
+    typeof c.on === "boolean" && Object.hasOwn(phases, c.phase) && typeof c.message === "string" &&
+    Number.isInteger(c.total_count) && c.total_count >= 0 && Number.isInteger(c.restore_count) &&
+    c.restore_count >= 0 && c.restore_count <= c.total_count ? c : null;
+}
+
+function roomPower({zone_id, hvac_mode}, title) {
+  if (typeof zone_id !== "string" || !zone_id || !["heat","off"].includes(hvac_mode)) {
+    return '<small class="power-unknown">开关待确认</small>';
+  }
+  return `<button class="power" role="switch" aria-label="${esc(title)}" aria-describedby="heating-note"
+    data-zone-id="${esc(zone_id)}" aria-checked="${hvac_mode === "heat"}"><span></span></button>`;
+}
+
+function room(hass, id, key, controls, reading) {
   const get = suffix => entity(hass.states, `sensor.cp_${key}_${suffix}`);
   const target = entity(hass.states, id, true);
   const current = get("zone_temperature");
   const source = get("setpoint_source");
-  const verdict = entity(hass.states, `sensor.cp_${key}_comfort_verdict`, true);
-  const request = entity(hass.states, `binary_sensor.cp_${key}_heat_request`);
-  const device = hass.devices?.[hass.entities?.[id]?.device_id];
-  const friendly = hass.states[id]?.attributes?.friendly_name?.replace(/\s*(有效目标温度|有效目标|有效设定温度|effective setpoint)$/i, "");
-  const title = device?.name_by_user || device?.name || friendly || key;
+  const verdict = reading.legacy_comfort && entity(hass.states, `sensor.cp_${key}_comfort_verdict`, true);
+  const title = reading.name || key;
   const short = title.replace(/(地暖|采暖)$/, "").trim() || title;
-  const symbol = roomSymbol(title);
-  const mode = label(source.state ?? target.attrs.source);
-  const summary = demandText(target.attrs.summary);
-  const off = target.attrs.hvac_mode === "off" || verdict.attrs.hvac_mode === "off";
-  const below = verdict.attrs.reason_codes?.includes("below_target_without_demand");
-  const reliable = num(current.state) !== null && num(target.state) !== null &&
-    [current, target].every(item => !item.attrs.feedback_quality || item.attrs.feedback_quality === "valid");
-  let badge = "待确认", tone = "";
-  if (off) {
-    badge = "已关闭";
-  } else if (request.state === "on") {
-    badge = "请求供暖";
-    tone = "heat";
-  } else if (request.state === "off" && reliable) {
-    const met = !below && (summary.endsWith("已达标") || num(current.state) >= num(target.state));
-    badge = met ? "已达标" : "暂无请求";
-    tone = met ? "ok" : "";
-  }
-  const minutes = verdict.attrs.overheated_minutes;
-  const measured = reliable && request.state !== null && !off;
-  const comfortable = measured && verdict.state === "ok" && !below;
-  const comfort = off ? "已关闭" : !measured ? "待确认" : below ? "低于目标·暂无请求" : label(verdict.state);
-  const duty = num(verdict.attrs.demand_duty_pct);
+  const off = reading.on === false;
+  const request = off ? "已关闭" : reading.request === true ? "请求供暖" :
+    reading.request === false ? "暂无请求" : "请求待确认";
+  const waiting = reading.target == null || !reading.status || ["pending","unknown"].includes(reading.status);
+  const comfortable = !waiting && reading.status === "ok";
+  const comfort = off ? "已关闭" : waiting ? "待确认" : reading.label;
+  const badge = off || waiting ? comfort : reading.request === false && comfortable ? "已达标" : request;
+  const rowStatus = badge === request ? comfort : request;
+  const tone = badge === "请求供暖" ? "heat" : badge === "已达标" ? "ok" : "";
+  const demand = reading.request && reading.request_seconds > 0 && !off ?
+    request + " " + elapsed(reading.request_seconds) : request;
+  const summary = [demand, !off && comfort, "温控器设定 " + temp(reading.target),
+    "室温 " + temp(reading.current)].filter(Boolean).join(" · ");
+  const minutes = verdict?.attrs?.overheated_minutes;
+  const duty = num(verdict?.attrs?.demand_duty_pct);
   return {
-    dutyRow: `<button ${verdict.link}><span>${esc(title)}</span><b>${duty === null ? "暂无样本" :
+    fact: `<p class="empty">${esc(title)} · ${esc(summary)}</p>`,
+    dutyRow: !verdict ? "" : `<button ${verdict.link}><span>${esc(title)}</span><b>${duty === null ? "暂无样本" :
       format(duty, "%", 1) + " · " + format(verdict.attrs.demanding_minutes, " 分钟")}</b></button>`,
-    cold: measured && verdict.state === "underheating",
     row: `<button class="zone" ${target.link} title="${esc(summary)}">
-      <strong>${esc(short)}</strong><small>${off ? "暂停调节" : mode + " " + temp(target.state, 1)}</small>
-      <span class="badge ${tone}">${badge}</span></button>`,
+      <strong>${esc(short)}</strong><small>${off ? "暂停调节" : "设定 " + temp(reading.target) + " · " + esc(rowStatus)}</small>
+      <span class="badge ${tone}">${esc(badge)}</span></button>`,
     card: `<section class="card room">
-      <div class="row">${icon(symbol)}<h2>${esc(title)}</h2></div>
-      <button class="stats" ${verdict.link}>
-        <span>24 小时达标率<b>${format(verdict.attrs.compliance_pct, "%", 1)}</b></span>
-        <span>超温<b class="minutes ${num(minutes) > 0 ? "hot" : ""}">${format(minutes, " 分钟")}</b></span>
-      </button>
+      <div class="row">${icon(roomSymbol(title))}<h2>${esc(title)}</h2>${controls ? roomPower(target.attrs, title) : ""}</div>
+      <details data-detail="room-${esc(key)}">
+        <summary class="stats">
+          ${verdict ? `<span>24h 计算目标达标率<b>${format(verdict.attrs.compliance_pct, "%", 1)}</b></span>
+          <span>超温<b class="minutes ${num(minutes) > 0 ? "hot" : ""}">${format(minutes, " 分钟")}</b></span>` :
+            "查看房间详情"}
+        </summary>
+        ${verdict ? '<p class="empty">近 24 小时，按控制计算目标</p>' : ""}
+        <p>${esc(summary)}</p>
+        <p>${esc(reading.advice)}</p>
+      </details>
       <div class="tiles">
-        ${tile(target, "有效目标", "thermometer", temp(target.state, 1))}
-        ${tile(current, "房间温度", "thermometer", temp(current.state, 1))}
-        ${tile(verdict, "舒适判定", comfortable ? "check" : "thermometer", comfort, comfortable ? "good" : below ? "description" : "")}
-        ${tile(source, "目标来源", "calendar", mode)}
+        ${tile({link:"disabled"}, "温控器设定", "thermometer", temp(reading.target))}
+        ${tile(current, "房间温度", "thermometer", temp(reading.current))}
+        ${tile({link:"disabled"}, "舒适判定", comfortable ? "check" : "thermometer", comfort,
+          comfortable ? "good" : "description")}
+        ${tile(source, "计划目标", "calendar", temp(reading.plan))}
       </div></section>`,
   };
 }
@@ -283,9 +345,80 @@ function timeline(recent) {
   ).join("") || '<p class="empty">暂无运行记录</p>';
 }
 
-function analysis(states, summary, rooms, supply) {
+function elapsed(seconds) {
+  const n = num(seconds);
+  if (n === null) return "未知";
+  if (n === 0) return "0 分钟";
+  const hours = Math.floor(n/3600), minutes = Math.floor(n/60) % 60;
+  return [hours && hours + " 小时", minutes && minutes + " 分钟",
+    !hours && n%60 >= 1 && Math.floor(n%60) + " 秒"].filter(Boolean).join(" ") || "不足 1 秒";
+}
+
+function gasLabel(day, zone) {
+  const date = Date.parse(day.gas_at);
+  const at = day.today && Number.isFinite(date) ? new Intl.DateTimeFormat("zh-CN",
+    {timeZone:zone, hour:"2-digit", minute:"2-digit", hourCycle:"h23"}).format(date) : "";
+  const total = day.gas == null ? "未知" : format(day.gas, " " + (day.gas_unit || "m³"));
+  return [total, at && "截至 " + at, day.gas_reason].filter(Boolean).join(" · ");
+}
+
+const countLabel = counts => counts?.cycles > 0 && counts.short != null ?
+  format(counts.short) + "/" + format(counts.cycles) : "未知";
+const totals = lines => `<div class="totals">${lines.filter(Boolean).map(t => `<span>${esc(t)}</span>`).join("")}</div>`;
+
+function dailyRow(day, rooms, zone) {
+  const head = `<strong>${esc(day.date)}${day.today ? " · 今天（未结束）" : ""}</strong>`;
+  if (day.missing) return `<div class="daily-row">${head} · ${esc(day.reason || "暂无记录")}</div>`;
+  const roomRows = Object.entries(day.rooms || {}).map(([id,r]) => {
+    if (!Object.hasOwn(rooms,id)) return "";
+    const percent = r.seconds > 0 && r.percent != null ? format(r.percent, "%", 1) : "未知";
+    return `<div class="daily-room"><strong>${esc(rooms[id].name)}</strong>
+      <span>观测 ${elapsed(r.seconds)}</span><span>达标率 ${percent}</span>
+      <span>偏冷 ${elapsed(r.cold)}</span><span>超温 ${elapsed(r.hot)}</span>
+      <span>${esc([r.label, r.reason].filter(Boolean).join(" · "))}</span></div>`;
+  }).join("");
+  return `<div class="daily-row">${head}
+    ${totals([
+      "heating" in day && "采暖燃烧 " + elapsed(day.heating), day.heating_label,
+      "cycles" in day && "短烧/完整周期 " + countLabel(day),
+      "dhw" in day && "生活热水燃烧 " + elapsed(day.dhw), day.dhw_label,
+      "outdoor" in day && "室外均温 " + (day.outdoor == null ? "未知" : temp(day.outdoor)),
+      "gas" in day && "全屋用气 " + gasLabel(day, zone),
+    ])}
+    ${roomRows}${day.reason ? `<p class="empty">${esc(day.reason)}</p>` : ""}</div>`;
+}
+
+function cycleWindow(w, days) {
+  if (!w) return "";
+  const split = g => ["单区 " + countLabel(g.single), "多区 " + countLabel(g.multi)];
+  return `<div class="window"><strong>近 ${days} 个完整日 · ${days === 7 ? "采暖短烧" : "同条件对比"}</strong>
+    ${totals([`${w.start} 至 ${w.end}`, `有效 ${format(w.days)} 天`,
+      ...(days === 7 ? ["短烧/完整周期 " + countLabel(w)] : split(w)), `排除 ${format(w.excluded)} 个`])}
+    ${esc(w.reason)}${(w.groups || []).map(g => totals([g.label,...split(g),g.reason])).join("")}</div>`;
+}
+
+function roomNames(ids, rooms) {
+  return (ids || []).map(key => rooms[key]?.name).filter(Boolean).join("、");
+}
+
+function combinations(report) {
+  const stats = report?.combinations?.stats;
+  if (!stats?.length) return "";
+  return `<details class="report" data-detail="combinations"><summary>近 24 小时请求组合</summary>
+    ${report.combination_coverage_complete ? "" : '<p class="empty">请求覆盖不足，仅列已观测的请求</p>'}
+    ${stats.map(s => `<div class="window">
+      <strong>${esc(roomNames(s.zone_ids,report.rooms) || "未记录到明确请求")}</strong>
+      ${totals([format(s.count," 次"), "累计 " + elapsed(s.total_seconds),
+        s.zone_ids.length && "占请求时长 " + format(s.share * 100,"%",1),
+        "平均 " + elapsed(s.average_seconds), "最长 " + elapsed(s.longest_seconds)])}
+    </div>`).join("")}</details>`;
+}
+
+function analysis(hass, summary, rooms, supply, report) {
+  const {states} = hass;
+  const zone = hass.config?.time_zone;
+  const today = report?.days?.find(d => d.today);
   const cycling = entity(states, "sensor.cp_cycling_quality");
-  const gas = entity(states, "sensor.cp_gas_today");
   const days = entity(states, "sensor.cp_degree_days_today", true);
   const month = entity(states, "sensor.cp_gas_per_degree_day", true);
   const monthlyCoverage = num(month.attrs.coverage_this_month);
@@ -294,19 +427,25 @@ function analysis(states, summary, rooms, supply) {
     month.attrs.month_trusted === false ? "本月样本不足" : format(month.state, " m³/°C·d");
   const metric = (item, name, value) =>
     `<button ${item.link}><span>${name}</span><b>${esc(value)}</b></button>`;
-  const trusted = cycling.attrs.quality === "valid" && cycling.attrs.includes_dhw === false;
-  const bins = trusted && cycling.attrs.histogram_heating;
   const coverage = num(days.attrs.coverage);
-  const shortCycles = trusted && entity(states, "binary_sensor.cp_short_cycle_alert").state === "on";
-  const advice = shortCycles ? "检测到短循环，请对比单间与多间请求时的燃烧时长，先核查水路再调整曲线。" :
-    rooms.some(room => room.cold) ? "有房间欠温。若仅该房间请求占比高，先检查该区供暖；多间持续欠温再检查冷天曲线。" :
-    "请求占比按各房间有效观测时长计算。请结合欠温和短循环判断，不能单凭占比调整曲线。";
-  return `<details class="card"><summary>运行分析</summary>
+  const old = cycling.attrs;
+  const legacy = old.includes_dhw ? "可能包含生活热水" :
+    old.quality === "valid" ? format(old.heating_runtime_minutes_24h, " 分钟") : "数据不足";
+  return `<details class="card" data-detail="analysis"><summary>运行分析</summary>
+    ${rooms.map(r => r.fact).join("")}
+    ${report ? `<details class="report" data-detail="reasons"><summary>为什么</summary>
+      ${(report.items || []).map(it => `<div class="finding"><strong>${esc(it.summary)}</strong>
+        ${it.repeat ? " · 重复出现" : ""}
+        <p>${esc([roomNames(it.rooms,report.rooms),it.reason,it.evidence].filter(Boolean).join(" · "))}</p>
+        <p>${esc(it.advice)}</p></div>`).join("")}
+      ${report.error ? `<p class="empty">${esc(report.error)}</p>` : ""}
+      ${cycleWindow(report.short?.week, 7)}${cycleWindow(report.short?.month, 30)}
+    </details>` : '<p class="empty">采暖助手暂无可用资料</p>'}
+    ${report?.days?.length ? `<details class="report" data-detail="days"><summary>每日汇总</summary>
+      ${report.days.some(d => "gas" in d) ? '<p class="empty">全屋用气含生活热水、烹饪等其他负荷。</p>' : ""}
+      ${report.days.map(d => dailyRow(d, report.rooms, zone)).join("")}</details>` : ""}
     <div class="metrics">
-      ${metric(cycling, "24 小时采暖燃烧时长", trusted ? format(cycling.attrs.heating_runtime_minutes_24h, " 分钟") :
-        cycling.attrs.includes_dhw ? "可能包含生活热水" : "数据不足")}
-      ${metric(cycling, "平均单次采暖时长", trusted ? format(cycling.attrs.average_heating_burn_seconds, " 秒") : "—")}
-      ${states["sensor.cp_gas_today"] ? metric(gas, "今日全屋用气（含热水、烹饪）", format(gas.state, " m³")) : ""}
+      ${today && "gas" in today ? metric({link:"disabled"}, "今日全屋用气（含其他负荷）", gasLabel(today,zone)) : ""}
       ${states["sensor.cp_degree_days_today"] ? metric(days, "今日采暖度日", coverage === 0 ? "暂无样本" : format(days.state)) +
         metric(days, "今日室外温度覆盖率", coverage === null ? "—" :
           format(coverage * 100, "%", 1) + (days.attrs.trusted === false ? " · 样本不足" : "")) : ""}
@@ -315,10 +454,16 @@ function analysis(states, summary, rooms, supply) {
         metric(month, "本月全屋每度日用气", monthlyStatus) : ""}
     </div>
     ${month.attrs.month_misaligned ? `<p class="empty">${energyChangeNote}</p>` : ""}
-    ${bins ? `<div class="bins">采暖燃烧分布 ${Object.entries(bins).map(([range, count]) =>
-      `<span>${esc(range)} · ${format(count, " 次")}</span>`).join("")}</div>` : ""}
-    ${rooms.length ? `<h3>近 24 小时供暖请求占比</h3><div class="metrics">${rooms.map(r => r.dutyRow).join("")}</div>
-      <p class="empty">${advice}</p>` : ""}
+    ${states["sensor.cp_cycling_quality"] ? `<h3>近 24 小时燃烧统计 · 旧口径</h3>
+      <p class="empty">历史回路未核实，可能包含故障或失联中断的周期，仅供参考。</p>
+      <div class="metrics">${metric(cycling, "累计时长", legacy)}
+        ${metric(cycling, "平均单次时长", old.quality === "valid" && old.includes_dhw === false ?
+          format(old.average_heating_burn_seconds," 秒") : "—")}</div>
+      ${old.quality === "valid" && old.includes_dhw === false && old.histogram_heating ?
+        totals(Object.entries(old.histogram_heating).map(([k,v]) => `${k} · ${format(v)} 次`)) : ""}` : ""}
+    ${combinations(report)}
+    ${rooms.some(r => r.dutyRow) ? `<h3>近 24 小时供暖请求占比</h3><div class="metrics">${rooms.map(r => r.dutyRow).join("")}</div>
+      <p class="empty">按各房间有效观测时长计算。</p>` : ""}
     <p class="empty">${esc(summary)}</p>
     ${supply.attrs.feedback_blocked_reason ? `<p class="empty">${esc(supply.attrs.feedback_blocked_reason)}</p>` : ""}</details>`;
 }
@@ -348,7 +493,49 @@ function probeRow(states) {
   </div>`;
 }
 
-function dashboard(hass) {
+const reminderReasons = {
+  reminder_unavailable:"暂时无法判断是否需要开暖",
+  no_rooms:"尚未配置采暖房间",
+  room_unavailable:"有房间的地暖开关状态未知",
+  missing_temperature:"有房间缺少室温读数",
+  forecast_unavailable:"暂时无法读取天气预报",
+  forecast_incomplete:"明后天的最高温预报不完整",
+  unsupported_unit:"温度单位无法识别",
+  boiler_unavailable:"暂时无法确认锅炉采暖状态",
+};
+
+function heatingReminder(hass, heat, system) {
+  const {heating_reminder:r, heating_controls:c} = heat.attrs;
+  if (!r || hass.connected === false || (c && c.phase !== "idle")) return "";
+  if (r.status === "dismiss_failed") {
+    return '<p class="heating-reminder" role="status">旧的开暖通知未能撤下，请忽略</p>';
+  }
+  if (c?.on) return "";
+  const warning = r.notification_error ? "<strong>HA 通知异常，提醒仅在此显示</strong>" : "";
+  if (r.status === "insufficient") {
+    const reason = Object.hasOwn(reminderReasons, r.reason) ? reminderReasons[r.reason] : "暂无有效数据";
+    return `<p class="heating-reminder" role="status">开暖提醒暂停 · ${reason}${warning}</p>`;
+  }
+  const highs = [num(r.tomorrow_high), num(r.day_after_high)];
+  if (r.status !== "suggest" || highs.includes(null)) return "";
+  // Compare calendar dates in HA's zone, including when the browser is abroad.
+  const clock = new Intl.DateTimeFormat("en", {timeZone:hass.config?.time_zone,
+    year:"numeric", month:"numeric", day:"numeric", hour:"numeric", hourCycle:"h23"});
+  const {year,month,day,hour} = Object.fromEntries(clock.formatToParts().map(p => [p.type, Number(p.value)]));
+  const date = n => new Date(Date.UTC(year, month - 1, day + n)).toISOString().slice(0,10);
+  if (r.tomorrow !== date(1) || r.day_after !== date(2)) return "";
+
+  const current = num(system.attrs.current_temperature);
+  const unit = system.attrs.temperature_unit || hass.config?.unit_system?.temperature;
+  const average = current === null ? "" :
+    `<span>全屋平均 ${temp(unit === "°F" ? (current-32)*5/9 : current)}，</span>`;
+  const high = n => temp(n, Number.isInteger(n) ? 0 : 1);
+  return `<p class="heating-reminder suggest" role="status">
+    <strong>建议${hour >= 18 ? "今晚" : "今天"}开地暖</strong>
+    ${average}<span>明天最高 ${high(highs[0])}，</span><span>后天最高 ${high(highs[1])}。</span>${warning}</p>`;
+}
+
+function dashboard(hass, controls, report, readError) {
   const {states} = hass;
   const get = id => entity(states, id);
   const heat = get("sensor.cp_heating_state");
@@ -363,8 +550,19 @@ function dashboard(hass) {
   const rooms = [];
   for (const id of Object.keys(states)) {
     const match = /^sensor\.cp_(.+)_effective_setpoint$/.exec(id);
-    if (match) rooms.push(room(hass, id, match[1]));
+    if (!match) continue;
+    const key = states[id].attributes?.zone_id || match[1];
+    if (report?.rooms && Object.hasOwn(report.rooms,key)) {
+      rooms.push(room(hass, id, match[1], controls, report.rooms[key]));
+    }
   }
+  const reminder = heatingReminder(hass, heat, system);
+  const phase = heat.attrs.heating_controls?.phase;
+  const issue = report?.items?.[0];
+  const failure = readError || report?.error;
+  const priority = phase && phase !== "idle" ? controls ? "" :
+    `<p class="advisor" role="status">${esc(phases[phase])}</p>` :
+    reminder || (failure || issue ? `<p class="advisor" role="status"><b>${esc(failure || issue.summary)}</b>${failure ? "" : esc(issue.advice)}</p>` : "");
   const full = heat.attrs.supply_summary || supply.attrs.summary;
   const suggested = suggestedTemp(supply);
   const readback = supply.attrs.supply_readback_mismatch ? "回读未确认，暂停自动调温" :
@@ -375,11 +573,12 @@ function dashboard(hass) {
     <section class="card">
       <h2>实时决策与运行时间线</h2>
       <div class="headline">${icon("fire", active ? "fire" : "")}
-        <div><h3>${esc(demandText(heat.attrs.summary) || (heat.state ? label(heat.state) : "采暖状态不可用"))}</h3>
+        <div><h3>${esc(demandText(report?.overview) || (heat.state ? label(heat.state) : "采暖状态不可用"))}</h3>
         <button class="supply" ${supply.link} title="${esc(full)}">${caption}${readback ? " · " + readback : ""}</button></div>
       </div>
+      ${priority}
       ${rooms.map(r => r.row).join("") || '<p class="empty">暂无可用房间</p>'}
-      <div class="history"><h3>最近动态</h3><div class="timeline" tabindex="0">${timeline(heat.attrs.recent_events)}</div></div>
+      <div class="history"><h3>最近动态</h3><div class="timeline" tabindex="0">${timeline(report?.timeline)}</div></div>
     </section>
     <section class="card overview">
       <h2>系统总览</h2>
@@ -403,7 +602,7 @@ function dashboard(hass) {
     </div>
     <div class="chart" aria-live="polite"></div></div>
   </section>
-  ${analysis(states, full, rooms, supply)}`;
+  ${analysis(hass, full, rooms, supply, report)}`;
 }
 
 
@@ -451,20 +650,21 @@ function historySeries(data, start, end) {
     back.push([at, probeValue(attrs?.return)]);
   }
   const rows = data[BURNER] || [];
-  let known = false;
+  // Recorder can stamp a copied state at the window boundary. Only the
+  // observed ignition and its validity deadline establish a heating interval.
   rows.forEach((row, index) => {
     const a = row.a;
-    if (row.s === "unavailable" || a?.quality !== "valid") return;
-    known = true;
-    if (a.burning !== true || a.kind !== "heating") return;
-    const left = Math.max(start, row.lu);
-    const right = Math.min(end, rows[index + 1]?.lu ?? end);
-    if (right <= left) return;
+    if (row.s === "unavailable" || a?.quality !== "valid" || a.burning !== true || a.kind !== "heating") return;
+    const since = Date.parse(a.heating_started_at) / 1000;
+    const until = Date.parse(a.heating_valid_until) / 1000;
+    const left = Math.max(start, row.lu, since);
+    const right = Math.min(end, rows[index + 1]?.lu ?? end, until);
+    if (!(right > left)) return;
     const previous = burns.at(-1);
-    if (previous?.[1] === left) previous[1] = right;
-    else burns.push([left, right]);
+    if (previous?.[1] === left && previous[2] === since) previous[1] = right;
+    else burns.push([left, right, since]);
   });
-  return {supply, back, burns, known};
+  return {supply, back, burns};
 }
 
 function plot(width, start, end, lines, burns, tick, marker, preview = false) {
@@ -602,9 +802,11 @@ function curvePreview(draft, saved, attrs, width, invalid) {
     <p aria-live="polite">${status}</p>`;
 }
 
-function historyChart(history, width, zone) {
+function historyChart(history, width, zone, confirmed) {
   if (!history || history.message) return `<p class="empty">${esc(history?.message || "正在读取采暖历史…")}</p>`;
-  const {supply, back, burns, known, end} = history;
+  const {supply, back, end} = history;
+  const from = Date.parse(confirmed) / 1000;
+  const burns = history.burns.filter(([, , started]) => started >= from);
   const hasSupply = supply.some(p => p[1] !== null);
   const hasBack = back.some(p => p[1] !== null);
   const clock = new Intl.DateTimeFormat("zh-CN", {hour:"2-digit", minute:"2-digit", timeZone:zone, hour12:false});
@@ -613,11 +815,11 @@ function historyChart(history, width, zone) {
     hasBack && '<span><i class="back"></i>回水实测</span>',
     burns.length && '<span><i class="burn"></i>采暖燃烧时段</span>',
   ].filter(Boolean).join("");
-  if (!legend) return '<p class="empty">近 24 小时暂无供回水实测或采暖燃烧记录</p>';
+  if (!legend) return '<p class="empty">近 24 小时暂无供回水实测或可核实的采暖燃烧记录</p>';
   return `<div class="legend">${legend}</div>
     ${plot(width, end-DAY, end, [supply, back], burns, t => clock.format(t*1000))}
     <p>${!hasSupply && !hasBack ? "暂无有效水温记录。" : ""}
-       ${burns.length ? "阴影仅标出已确认的采暖燃烧时段。" : known ? "未记录到采暖燃烧。" : "暂无可用的燃烧历史。"}</p>`;
+       ${burns.length ? "阴影仅标出确认用途后的采暖燃烧时段，未标处可能缺少记录。" : "暂无可核实的采暖燃烧历史。"}</p>`;
 }
 
 
@@ -792,10 +994,13 @@ const defaults = {
 };
 const hints = {
   boiler_entity:"选择控制采暖供水的热源。",
-  burner_state_entity:"请选择独立采暖燃烧实体，用于统计采暖点火和判断室温微调条件。",
+  burner_state_entity:"选择独立采暖燃烧实体，保存新选择即确认采暖用途。用于统计采暖点火和判断室温微调条件。",
+  dhw_burner_state_entity:"选择独立生活热水燃烧状态，留空时显示未知。两路不能使用同一实体。",
+  burner_confirmed:"从本次确认开始统计，不追认旧数据。只更换热源时请先保存，再确认原实体。",
   supply_probe_entity:"测量流向房间的水温，可留空。",
   return_temp_entity:"测量流回热源的水温，可留空。",
   outdoor_temperature_entity:"天气补偿使用这只传感器的读数。",
+  heating_reminder_weather_entity:"全屋地暖关闭、平均室温不超过 18°C，且明后天最高温都不超过 12°C 时提醒。只提醒，不自动开启。",
   outdoor_stale_minutes:"超时未更新，暂停自动调整供水温度。",
   verify_set_hvac_mode_heating_only:"确认采暖与生活热水可独立控制。",
   verify_set_temperature_is_supply:"确认调节的是供水温度。",
@@ -850,6 +1055,52 @@ const curvePresets = [
   name, hint, points: {outdoor_design: 0, supply_design: supply, outdoor_stop: 15, supply_eco: 40},
 }));
 
+const otherBurner = {
+  burner_state_entity: "dhw_burner_state_entity",
+  dhw_burner_state_entity: "burner_state_entity",
+};
+
+function burnerCandidate(key, name, attrs) {
+  // Both circuits can report the same Standby/Burning value. Filter by purpose,
+  // never by the current reading, and leave confirmation to the administrator.
+  if (attrs.unit_of_measurement || attrs.state_class ||
+      (attrs.device_class && attrs.device_class !== "enum")) return false;
+  if (/累计|时长|次数|温度|功率|\b(total|duration|time|hours?|minutes?|count|starts?|cycles?|temperature|power)\b/.test(name)) return false;
+  const signal = /燃烧|火焰|点火|\b(burner|burning|flame|firing|ignition)\b/.test(name) ||
+    (Array.isArray(attrs.options) && attrs.options.some(v => /^(burning|flame)$/i.test(v)));
+  if (!signal) return false;
+  if (/热水|生活用水|\b(dhw|hot ?water|water heating)\b/.test(name)) return key === "dhw_burner_state_entity";
+  if (/采暖|供暖|地暖|\b(heating|ch)\b/.test(name)) return key === "burner_state_entity";
+  return true;
+}
+
+function gasMeterCandidate(name, attrs) {
+  if (!/^m[³3]$/i.test(attrs.unit_of_measurement) || attrs.state_class === "measurement") return false;
+  // Period totals can use the same gas class and unit as the cumulative meter.
+  if (/[今昨]日|[本上每今去][天日周月年]|\b(today|yesterday|hourly|daily|weekly|monthly|yearly|annual|day|week|month|year)\b/.test(name)) return false;
+  return attrs.device_class ? attrs.device_class === "gas" : /燃气|天然气|煤气|用气量|\bgas\b/.test(name);
+}
+
+function bindingOptions(hass, data, key, domain = "sensor", temperature = false) {
+  const options = {"": domain === "climate" ? "请选择实体" : "未绑定"};
+  for (const [id, state] of Object.entries(hass.states)) {
+    if (!id.startsWith(domain + ".") || hass.entities?.[id]?.platform === "climatepilot" ||
+        id.startsWith(domain + ".cp_")) continue;
+    const attrs = state.attributes || {};
+    if (temperature && attrs.device_class !== "temperature") continue;
+    if (domain === "weather" && !(attrs.supported_features & 1)) continue;
+    if (otherBurner[key] || key === "gas_meter_entity") {
+      const name = (id + " " + (attrs.friendly_name || "")).toLowerCase().replace(/[_-]+/g, " ");
+      if (otherBurner[key] && (id === data[otherBurner[key]] || !burnerCandidate(key, name, attrs))) continue;
+      if (key === "gas_meter_entity" && !gasMeterCandidate(name, attrs)) continue;
+    }
+    options[id] = attrs.friendly_name ? `${attrs.friendly_name} · ${id}` : id;
+  }
+  const selected = data[key];
+  if (selected && !Object.hasOwn(options, selected)) options[selected] = `${selected}（请核对实体）`;
+  return options;
+}
+
 function formFields(hass, data, section) {
   function number(key, title, min, max, step = "any", minutes = false) {
     const scale = minutes ? 60 : 1;
@@ -871,27 +1122,23 @@ function formFields(hass, data, section) {
     </select>${hint(key)}</label>`;
   }
   function binding(key, title, domain = "sensor", temperature = false) {
-    const required = domain === "climate";
-    const options = {"": required ? "请选择实体" : "未绑定"};
-    for (const [id, state] of Object.entries(hass.states)) {
-      if (!id.startsWith(domain + ".") || hass.entities?.[id]?.platform === "climatepilot" ||
-          id.startsWith(domain + ".cp_")) continue;
-      const attrs = state.attributes || {};
-      if (temperature && attrs.device_class !== "temperature") continue;
-      options[id] = attrs.friendly_name ? `${attrs.friendly_name} · ${id}` : id;
-    }
-    const selected = data[key];
-    if (selected && !Object.hasOwn(options, selected)) options[selected] = `${selected}（请核对实体）`;
-    return choice(key, title, options, required);
+    return choice(key, title, bindingOptions(hass, data, key, domain, temperature), domain === "climate");
   }
   switch (section) {
     case "bindings": return [
       binding("boiler_entity", "采暖热源", "climate"),
-      binding("burner_state_entity", "燃烧状态"),
+      binding("burner_state_entity", "采暖燃烧实体"),
+      Object.hasOwn(data, "burner_confirmed") ?
+        toggle("burner_confirmed", "确认此实体用于采暖燃烧") : "",
+      Object.hasOwn(data, "dhw_burner_state_entity") ?
+        binding("dhw_burner_state_entity", "生活热水燃烧实体（可选）") : "",
       binding("supply_probe_entity", "供水温度探头", "sensor", true),
       binding("return_temp_entity", "回水温度探头", "sensor", true),
       binding("outdoor_temperature_entity", "室外温度", "sensor", true),
       number("outdoor_stale_minutes", "室外读数有效期（分钟）", 10, 1440),
+      Object.hasOwn(data, "heating_reminder_weather_entity") ?
+        binding("heating_reminder_weather_entity", "开暖提醒天气源", "weather") +
+        "<small>选择逐日天气预报后启用开暖提醒，清空可停用。启用后，能查看采暖状态的账号也能看到明后天最高温。</small>" : "",
       "<h3>设备核验</h3><small>请按实际设备逐项确认。更换热源后需要重新核验。</small>",
       ...Object.entries(checks).map(([key,title]) => toggle(key,title)),
     ].join("");
@@ -974,14 +1221,20 @@ class ClimatePilotPanel extends HTMLElement {
     root.innerHTML = `<style>${css}${chartCSS}${settingsCSS}</style>
       <header><div class="bar"><button id="menu" aria-label="切换侧边栏">${svg("menu")}</button>
         ${svg("radiator")}<h1>采暖总览</h1>
-        <button id="settings" hidden>${svg("sliders")}参数与实体</button>
-        <button id="back" hidden>返回总览</button></div></header>
+        <button class="power" id="whole" role="switch" aria-describedby="heating-note" hidden>全屋采暖<span></span></button>
+        <button id="settings" hidden aria-label="参数与实体">${svg("sliders")}<span>参数与实体</span></button>
+        <button id="back" hidden>返回总览</button></div>
+        <p id="heating-note" role="status" hidden><span></span> <button id="retry-stop" hidden>重试关闭全屋</button></p></header>
       <div role="status" class="notice" hidden></div>
       <main></main><main class="settings" hidden></main>`;
     this.main = root.querySelector("main");
     this.editor = root.querySelector(".settings");
     this.editor.classList.add("no-hints");
     this.settingsButton = root.querySelector("#settings");
+    this.whole = root.querySelector("#whole");
+    this.heatingNote = root.querySelector("#heating-note");
+    this.retryStop = root.querySelector("#retry-stop");
+    this.retryStop.onclick = () => this.setHeating(this.retryStop);
     this.backButton = root.querySelector("#back");
     this.backButton.onclick = () => this.cancelEditor();
     this.settingsButton.onclick = () => this.openEditor();
@@ -991,6 +1244,10 @@ class ClimatePilotPanel extends HTMLElement {
     root.addEventListener("click", event => {
       const button = event.target.closest("button");
       if (!button) return;
+      if (button.matches(".power")) {
+        this.setHeating(button);
+        return;
+      }
       if (["weather","history"].includes(button.id)) {
         this.tab = button.id;
         this.draw();
@@ -1005,12 +1262,92 @@ class ClimatePilotPanel extends HTMLElement {
   }
 
 
+  syncHeating() {
+    const c = this.controls;
+    const note = this.heatingNote;
+    const priority = this.main.querySelector(".heating-reminder,.advisor");
+    if (priority) priority.hidden = !!this.heatingRequest || !!this.heatingError;
+    this.whole.hidden = !c || !this.editor.hidden;
+    if (this.whole.hidden) {
+      note.firstElementChild.textContent = "";
+      note.hidden = true;
+      return;
+    }
+    this.whole.setAttribute("aria-checked", String(c.on));
+    const offline = this.ha.connected === false;
+    const busy = ["starting","stopping","overrun"].includes(c.phase);
+    const blocked = offline || !!this.heatingRequest || busy || !c.total_count;
+    for (const button of this.shadowRoot.querySelectorAll(".power")) {
+      const noSelection = button === this.whole && !c.on && !c.restore_count;
+      button.setAttribute("aria-disabled", String(blocked || noSelection));
+    }
+    const detail = c.phase === "error" && c.revision === this.report?.switch_revision
+      ? this.report.switch_error : "";
+    const message = offline ? "与 HA 连接中断，请等待重连" :
+      !c.total_count ? "请先在「参数与实体」中配置房间" :
+      busy ? c.message || phases[c.phase] :
+      this.heatingRequest ? "等待设备回读…" :
+      detail || this.heatingError || c.message || phases[c.phase] ||
+      (!c.on && !c.restore_count ? "上次参与的房间已失效，请单独开启房间" : "");
+    note.classList.toggle("error", !!this.heatingError || c.phase === "error");
+    this.retryStop.hidden = c.retry_stop !== true || c.phase !== "error";
+    this.retryStop.disabled = blocked;
+    if (note.firstElementChild.textContent !== message) note.firstElementChild.textContent = message;
+    note.hidden = !message;
+  }
+
+  async setHeating(button) {
+    const c = this.controls;
+    if (!c || !this.editor.hidden || this.heatingRequest) return;
+    const retry = button === this.retryStop;
+    if (retry ? button.hidden || button.disabled : button.getAttribute("aria-disabled") !== "false") return;
+    const on = !retry && button.getAttribute("aria-checked") !== "true";
+    const zone_id = button.dataset.zoneId;
+    if (on && !c.on) {
+      const scope = zone_id ? `开启「${button.getAttribute("aria-label")}」` :
+        c.restore_count === c.total_count ? `开启全部 ${c.total_count} 间房` :
+        `恢复上次参与的 ${c.restore_count} 间房（共 ${c.total_count} 间）`;
+      if (!window.confirm(`${scope}，进入协调模式。已开启的房间也将由 ClimatePilot 接管。\n请先停用原地暖主控，并打开「总地暖允许」。本操作不会代你切换它们。\n确认开启？`)) return;
+    }
+    const request = {type:"climatepilot/heating/set", entry_id:c.entry_id, revision:c.revision, on};
+    if (zone_id) request.zone_id = zone_id;
+    this.heatingRequest = request;
+    this.heatingError = "";
+    this.syncHeating();
+    try {
+      const result = await this.ha.callWS(request);
+      if (this.heatingRequest !== request) return;
+      // The service can return before HA publishes a device's actual mode.
+      if (result.phase === "error") {
+        // Named failures belong only to the current, authorized advisor response.
+        this.finishHeating(this.controls.revision === request.revision && this.controls.phase !== "error"
+          ? phases.error : "");
+        this.readAdvisor();
+      } else if (this.controls.revision !== request.revision) {
+        this.finishHeating();
+      } else {
+        this.readbackTimer = setTimeout(() => this.finishHeating("未收到回读，请核对设备状态"), 30000);
+      }
+    } catch (error) {
+      if (this.heatingRequest === request) this.finishHeating(heatingRejection(error));
+    }
+  }
+
+  finishHeating(error = "") {
+    clearTimeout(this.readbackTimer);
+    this.readbackTimer = null;
+    this.heatingRequest = null;
+    this.heatingError = error;
+    this.syncHeating();
+  }
+
   async openEditor() {
     if (!this.ha.user?.is_admin || !this.editor.hidden) return;
     this.shadowRoot.querySelector(".notice").hidden = true;
     this.overviewScroll = this.scrollTop;
     this.main.hidden = this.settingsButton.hidden = true;
     this.editor.hidden = false;
+    this.syncHeating();
     this.backButton.hidden = false;
     this.scrollTop = 0;
     this.shadowRoot.querySelector("h1").textContent = "参数与实体";
@@ -1020,6 +1357,7 @@ class ClimatePilotPanel extends HTMLElement {
       const result = await this.ha.callWS({type:"climatepilot/settings/get"});
       if (this.session !== session) return;
       this.snapshot = result;
+      this.recheck = false;
       this.draft = structuredClone(result.settings);
       this.section = "bindings";
       this.renderEditor();
@@ -1043,6 +1381,7 @@ class ClimatePilotPanel extends HTMLElement {
     this.editor.replaceChildren();
     this.editor.hidden = true;
     this.main.hidden = false;
+    this.syncHeating();
     this.settingsButton.hidden = !this.ha?.user?.is_admin;
     this.shadowRoot.querySelector("h1").textContent = "采暖总览";
     this.draw();
@@ -1076,6 +1415,19 @@ class ClimatePilotPanel extends HTMLElement {
       </section>`;
     this.setupFieldHelp();
     this.syncPresets();
+    this.syncBurnerConfirmation();
+  }
+
+  syncBurnerConfirmation(bindingEdited = false) {
+    const confirmation = this.editor.querySelector("[name=burner_confirmed]");
+    if (!confirmation) return;
+    const base = this.snapshot.settings;
+    const selected = this.draft.burner_state_entity;
+    const fresh = !!selected && selected !== base.burner_state_entity;
+    confirmation.disabled = !selected || fresh || this.draft.boiler_entity !== base.boiler_entity;
+    if (bindingEdited) {
+      confirmation.checked = this.draft.burner_confirmed = fresh || (!confirmation.disabled && base.burner_confirmed);
+    }
   }
 
   setupFieldHelp() {
@@ -1145,6 +1497,14 @@ class ClimatePilotPanel extends HTMLElement {
     if (input.type === "checkbox") value = input.checked;
     if (input.tagName === "SELECT" && !value) value = null;
     obj[input.name] = value;
+    const peer = otherBurner[input.name];
+    if (peer) {
+      const select = this.editor.querySelector(`select[name="${peer}"]`);
+      const options = bindingOptions(this.ha, this.draft, peer);
+      select?.replaceChildren(...Object.entries(options).map(([id, text]) =>
+        new Option(text, id, false, id === (this.draft[peer] ?? ""))));
+    }
+    if (["boiler_entity","burner_state_entity"].includes(input.name)) this.syncBurnerConfirmation(true);
     if (input.name === "slots") {
       for (const button of zone.querySelectorAll("[data-schedule]")) {
         button.setAttribute("aria-pressed", String(schedulePresets[button.dataset.schedule][1] === value));
@@ -1228,8 +1588,51 @@ class ClimatePilotPanel extends HTMLElement {
     }
   }
 
+  // A completed switch can revise the configuration. Preserve independent edits,
+  // but never apply an old confirmation to a different boiler or sensor.
+  rebaseSettings(latest) {
+    const base = this.snapshot.settings;
+    if (latest.entry_id !== this.snapshot.entry_id) throw Error("采暖系统已切换，请重新打开设置");
+    const merged = structuredClone(latest.settings);
+    const same = (a,b) => JSON.stringify(a) === JSON.stringify(b);
+    let conflict = false;
+    for (const [key,value] of Object.entries(this.draft)) {
+      if (same(value,base[key])) continue;
+      if (same(base[key],merged[key])) merged[key] = value;
+      else if (!same(value,merged[key])) conflict = true;
+    }
+    const bindingChanged = ["boiler_entity","burner_state_entity"].some(k => base[k] !== latest.settings[k]);
+    if (bindingChanged) {
+      for (const key of ["boiler_entity","burner_state_entity","burner_confirmed",...Object.keys(checks)]) {
+        merged[key] = latest.settings[key];
+      }
+      this.section = "bindings";
+    }
+    this.draft = merged;
+    this.snapshot = latest;
+    this.recheck = false;
+    if (conflict || bindingChanged || !this.dirty) {
+      this.renderEditor();
+      throw Error(bindingChanged ? "热源或燃烧实体已变更，请重新确认用途" :
+        conflict ? "部分设置已在其他页面更改，冲突项已显示最新值，请核对后再保存" : "设置已是最新值");
+    }
+  }
+
   async saveEditor() {
     if (!this.dirty || this.saving || !this.ha.user?.is_admin) return;
+    const error = this.editor.querySelector(".error");
+    if (this.draft.burner_state_entity &&
+        this.draft.burner_state_entity === this.draft.dhw_burner_state_entity) {
+      error.textContent = "采暖和生活热水不能使用同一燃烧实体";
+      error.scrollIntoView({block:"nearest"});
+      return;
+    }
+    if (this.heatingRequest || ["starting","stopping","overrun"].includes(this.controls?.phase)) {
+      this.recheck = true;
+      error.textContent = "采暖开关操作尚未结束，请稍后再保存";
+      error.scrollIntoView({block:"nearest"});
+      return;
+    }
     const invalid = this.editor.querySelector(":invalid:not(fieldset)");
     if (invalid) {
       const details = invalid.closest("details");
@@ -1237,7 +1640,7 @@ class ClimatePilotPanel extends HTMLElement {
       invalid.reportValidity();
       return;
     }
-    const {entry_id, revision, settings} = this.snapshot;
+    const {settings} = this.snapshot;
     const removed = settings.zones.filter(old => !this.draft.zones.some(z => z.zone_id === old.zone_id));
     const warning = removed.length ? `将停止协调：${removed.map(z => z.name).join("、")}。` : "";
     if (!window.confirm(`${warning}保存全部修改并重新加载采暖配置？`)) return;
@@ -1247,8 +1650,14 @@ class ClimatePilotPanel extends HTMLElement {
     for (const el of this.editor.querySelectorAll("button,fieldset")) el.disabled = true;
     this.editor.querySelector("#save").textContent = "正在保存…";
     try {
+      if (this.recheck) {
+        const latest = await this.ha.callWS({type:"climatepilot/settings/get"});
+        if (this.session !== session) return;
+        this.rebaseSettings(latest);
+      }
+      const {entry_id, revision} = this.snapshot;
       const submitted = {...this.draft};
-      if (submitted.boiler_entity !== settings.boiler_entity && Object.keys(checks).some(k => submitted[k])) {
+      if (submitted.boiler_entity !== this.snapshot.settings.boiler_entity && Object.keys(checks).some(k => submitted[k])) {
         submitted.verified_boiler_entity = submitted.boiler_entity;
       }
       await this.ha.callWS({type:"climatepilot/settings/save", entry_id, revision, settings:submitted});
@@ -1262,37 +1671,143 @@ class ClimatePilotPanel extends HTMLElement {
     } catch (error) {
       if (this.session !== session) return;
       this.saving = this.backButton.disabled = false;
+      if (["busy", "revision_conflict"].includes(error?.code)) this.recheck = true;
       const alert = this.editor.querySelector(".error");
       alert.textContent = error?.message || "保存失败，请重新读取配置并核对结果。";
       for (const el of this.editor.querySelectorAll("button,fieldset")) el.disabled = false;
       this.syncPresets();
       this.editor.querySelector("#save").textContent = "保存设置";
+      this.editor.querySelector("#save").disabled = !this.dirty;
       alert.scrollIntoView({block:"nearest"});
     }
   }
 
   connectedCallback() {
     this.resize.observe(this);
-    this.refresh();
+    this.sources = null;
+    this.visibility = () => {
+      this.clearAdvisor();
+      if (this.ha) this.hass = this.ha;
+    };
+    document.addEventListener("visibilitychange", this.visibility);
+    if (this.ha) this.visibility();
     this.timer = setInterval(() => this.refresh(), 300000);
+    this.scheduleReminderClock();
   }
 
   disconnectedCallback() {
+    document.removeEventListener("visibilitychange", this.visibility);
     clearInterval(this.timer);
+    clearTimeout(this.reminderTimer);
+    this.clearAdvisor();
+    this.finishHeating();
+    if (this.ha) this.renderDashboard();
     this.resize.disconnect();
     this.request = null;
     this.sources = null;
   }
 
+  clearAdvisor() {
+    clearTimeout(this.renew);
+    clearTimeout(this.expire);
+    this.read = this.report = null;
+    this.readError = "";
+    this.heatingError = "";
+  }
+
+  async readAdvisor() {
+    const ha = this.ha;
+    if (!this.isConnected || document.hidden || ha?.connected === false || !ha?.callWS) return;
+    clearTimeout(this.renew);
+    const request = this.read = {};
+    const start = performance.now();
+    const query = {type:"climatepilot/advisor/get"};
+    if (this.entryId) query.entry_id = this.entryId;
+    // A new request cannot extend the previous response's authorization.
+    this.renew = setTimeout(() => this.readAdvisor(), 20000);
+    try {
+      const result = await ha.callWS(query);
+      if (this.read !== request) return;
+      const remaining = 30000 - (performance.now() - start);
+      if (remaining <= 0 || document.hidden || !result?.rooms ||
+          (this.entryId && this.entryId !== result.entry_id) ||
+          (this.configId && this.configId !== result.advisor_revision)) {
+        throw Error("Advisor response expired");
+      }
+      this.report = result;
+      this.readError = "";
+      clearTimeout(this.expire);
+      this.expire = setTimeout(() => {
+        this.report = null;
+        this.heatingError = "";
+        this.readError = "采暖助手授权已过期，正在重新核验";
+        this.renderDashboard();
+      }, remaining);
+    } catch {
+      if (this.read !== request) return;
+      clearTimeout(this.expire);
+      this.report = null;
+      this.heatingError = "";
+      this.readError = "采暖助手暂不可用，请检查连接和查看权限";
+    }
+    this.renderDashboard();
+  }
+
+  scheduleReminderClock() {
+    // Recheck the HA date and evening wording even if no entities have changed.
+    clearTimeout(this.reminderTimer);
+    if (this.isConnected && this.main.querySelector(".heating-reminder.suggest")) {
+      this.reminderTimer = setTimeout(() => { this.hass = this.ha; }, 60000 - Date.now() % 60000);
+    }
+  }
+
   set hass(hass) {
     if (!hass?.states) return;
     this.toggleAttribute("dark", Boolean(hass.themes?.darkMode));
+    const before = this.ha;
+    const account = before?.user?.id !== hass.user?.id || before?.user?.is_admin !== hass.user?.is_admin;
+    const heat = hass.states["sensor.cp_heating_state"];
+    const configId = heat?.attributes?.advisor_revision;
+    const entryId = heat?.attributes?.heating_controls?.entry_id;
+    const changed = this.entryId !== entryId || this.configId !== configId;
+    const online = hass.connected !== false && !document.hidden && this.isConnected;
+    // Each read covers both the visible sensors and the restricted detail lists.
+    const sensors = Object.keys(hass.states).filter(id => id.includes(".cp_"));
+    const removed = this.sensors?.some(id => !hass.states[id]);
+    const update = sensors.some(id => hass.states[id] !== before?.states[id]);
+    this.sensors = sensors;
+    if (account || changed || removed || !online) this.clearAdvisor();
+    this.entryId = entryId;
+    this.configId = configId;
     this.ha = hass;
-    if (!hass.user?.is_admin && !this.editor.hidden) this.closeEditor();
+    if ((account || !hass.user?.is_admin) && !this.editor.hidden) this.closeEditor();
+    if (this.draft && (changed || hass.connected === false)) this.recheck = true;
     this.settingsButton.hidden = !hass.user?.is_admin || !this.editor.hidden;
-    const markup = dashboard(hass);
+    const previous = this.controls;
+    this.controls = heatingControls(hass);
+    if (account || changed || hass.connected === false || !this.controls || this.controls.entry_id !== previous?.entry_id ||
+        (this.readbackTimer && this.controls.revision !== this.heatingRequest.revision)) {
+      this.finishHeating();
+    } else if (this.controls.revision !== previous.revision) {
+      this.heatingError = "";
+    }
+    const ids = [PROBES, BURNER].filter(id => hass.states[id]);
+    const sources = ids.join(",");
+    if (account || changed || this.sources !== sources) {
+      this.sources = sources;
+      this.ids = ids;
+      this.history = null;
+      this.request = null;
+      this.refresh();
+    }
+    if (online && (!this.read || update)) this.readAdvisor();
+    this.renderDashboard();
+  }
+
+  renderDashboard() {
+    const markup = dashboard(this.ha, this.controls, this.report, this.readError);
     if (this.markup !== markup) {
-      const open = this.main.querySelector("details")?.open;
+      const open = new Set([...this.main.querySelectorAll("details[open]")].map(d => d.dataset.detail));
       const scroll = this.main.querySelector(".timeline")?.scrollTop;
       const focus = this.shadowRoot.activeElement;
       const index = [...this.main.querySelectorAll("button,summary,.timeline")].indexOf(focus);
@@ -1302,22 +1817,19 @@ class ClimatePilotPanel extends HTMLElement {
       this.main.innerHTML = markup;
       if (curves) this.main.querySelector(".curves").replaceWith(curves);
       this.markup = markup;
-      this.main.querySelector("details").open = !!open;
+      for (const detail of this.main.querySelectorAll("details")) detail.open = open.has(detail.dataset.detail);
       this.main.querySelector(".timeline").scrollTop = scroll || 0;
       if (index >= 0) {
-        const next = this.main.querySelectorAll("button,summary,.timeline")[index];
-        if (next && next.dataset.entity === focus.dataset.entity) next.focus({preventScroll:true});
+        const next = focus.dataset.zoneId ?
+          [...this.main.querySelectorAll(".power")].find(el => el.dataset.zoneId === focus.dataset.zoneId) :
+          this.main.querySelectorAll("button,summary,.timeline")[index];
+        if (next && next.dataset.entity === focus.dataset.entity && next.dataset.zoneId === focus.dataset.zoneId) {
+          next.focus({preventScroll:true});
+        }
       }
     }
-    const ids = [PROBES, BURNER].filter(id => hass.states[id]);
-    const sources = ids.join(",");
-    if (this.sources !== sources) {
-      this.sources = sources;
-      this.ids = ids;
-      this.history = null;
-      this.request = null;
-      this.refresh();
-    }
+    this.scheduleReminderClock();
+    this.syncHeating();
     this.draw();
   }
 
@@ -1373,10 +1885,11 @@ class ClimatePilotPanel extends HTMLElement {
     }
     const zone = this.ha.config?.time_zone;
     const data = tab === "history" ? this.history : this.ha.states[SUGGESTION];
+    const confirmed = this.report?.heating_since;
     if (this.last?.chart === chart && this.last.width === width && this.last.tab === tab &&
-        this.last.data === data && this.last.zone === zone) return;
-    chart.innerHTML = tab === "history" ? historyChart(this.history, width, zone) : weatherChart(item, width);
-    this.last = {chart, width, tab, data, zone};
+        this.last.data === data && this.last.zone === zone && this.last.confirmed === confirmed) return;
+    chart.innerHTML = tab === "history" ? historyChart(this.history, width, zone, confirmed) : weatherChart(item, width);
+    this.last = {chart, width, tab, data, zone, confirmed};
   }
 }
 

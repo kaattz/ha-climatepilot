@@ -54,6 +54,7 @@ from .options_flow import (
     VERIFY_KEYS,
     ClimatePilotOptionsFlow,
     boiler_schema,
+    burner_errors,
     climate_selector,
     control_mode_selector,
     curve_from_input,
@@ -62,6 +63,7 @@ from .options_flow import (
     default_zone_config,
     error_key_for_climate,
     outdoor_schema,
+    update_burner_confirmation,
     validate_curve,
     verify_schema,
     zone_selection_errors,
@@ -121,7 +123,8 @@ class ClimatePilotConfigFlow(ConfigFlow, domain=DOMAIN):
             error = error_key_for_climate(self.hass, boiler)
             if error:
                 errors[CONF_BOILER_ENTITY] = error
-            else:
+            errors.update(burner_errors(self.hass, user_input, {}))
+            if not errors:
                 self._config[CONF_BOILER_ENTITY] = boiler
                 for key in BOILER_SENSOR_KEYS:
                     self._config[key] = user_input.get(key) or None
@@ -247,6 +250,7 @@ class ClimatePilotConfigFlow(ConfigFlow, domain=DOMAIN):
         """Create the entry, keeping the name in data and the rest in options."""
         name = str(self._config.get(CONF_SYSTEM_NAME) or DEFAULT_NAME)
         options = dict(self._config)
+        update_burner_confirmation({}, options)
         options.setdefault(CONF_WEATHER_MODE, default_weather_mode(options))
         options.setdefault(CONF_WEATHER_FEEDBACK_ENABLED, DEFAULT_WEATHER_FEEDBACK_ENABLED)
         options.setdefault(CONF_WEATHER_FEEDBACK_MAX_TRIM, DEFAULT_WEATHER_FEEDBACK_MAX_TRIM)

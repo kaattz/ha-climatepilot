@@ -10,7 +10,7 @@ by [HomeAxis](https://github.com/kaattz)
 
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://github.com/hacs/integration)
 [![HA Version](https://img.shields.io/badge/Home%20Assistant-2025.1%2B-18BCF2.svg)](https://www.home-assistant.io/)
-[![Version](https://img.shields.io/badge/version-0.6.1-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.7.0-blue.svg)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 > **v0.5.0 — 已在一台实机上以「观察模式」运行，但观察期未满、未经完整采暖季验证。**
@@ -125,9 +125,7 @@ KNX 面板没有 HA 用户身份，因此不能用 `context.user_id` 判断手�
 
 ### 6. 燃烧诊断
 
-基于锅炉燃烧状态统计最近燃烧时长、1h/24h 点火次数、周期直方图与短循环告警。**区分采暖燃烧与生活热水燃烧**，避免把洗澡点火误判为地暖短循环。短循环默认**仅告警**，不修改锅炉内部安全流程。
-
-V0.2 在此之上增加**燃烧质量分级**（`cycling_quality`，只看采暖燃烧的平均时长）与**无需求点火计数**（`unexplained_burns_24h`），用于区分"地暖在短循环"与"锅炉因生活热水/自身逻辑点火"。
+保留近 24 小时燃烧时长、点火次数、直方图、分级和短循环告警。旧统计可能包含回路未核实、故障或失联中断的周期。确认采暖燃烧实体后，可在只读采暖助手查看完整采暖周期与独立生活热水时长。
 
 ### 7. 探头诊断（V0.3）
 
@@ -146,6 +144,24 @@ V0.2 在此之上增加**燃烧质量分级**（`cycling_quality`，只看采暖
 
 安装要求与逐项处置建议见 [DEPLOYMENT 7.5](docs/DEPLOYMENT.md)。
 
+### 面板采暖开关（v0.6.2）
+
+管理员在「采暖总览」可以单开房间，也可以打开全屋采暖。首次全开，之后恢复上次总关时开启的房间。逐间关到零后，下次全屋开启会重新全选。已达标的房间也算开启。
+
+接管前先停用原地暖主控，确认外部采暖允许开关和设备核验。面板不会代为处理这些操作。开启会进入协调模式，沿用原来的日程、手动目标和天气补偿权限。各房间实际请求决定锅炉是否需要采暖。详见[开关与停暖顺序](docs/DASHBOARD.md#采暖开关)。
+
+### 开暖提醒（未发布，可选）
+
+管理员在「采暖总览 → 参数与实体 → 实体绑定」选择支持逐日预报的**开暖提醒天气源**并保存。默认关闭，选回「未绑定」即可停用。
+
+所有房间地暖都已关闭、全屋平均室温不超过 18℃，且明后天最高温都不超过 12℃ 时，面板会建议开暖，HA 通知中心同一轮降温只提醒一次。是否开启由你决定。详见[开暖提醒](docs/DASHBOARD.md#开暖提醒)。
+
+### 只读采暖助手（v0.7.0）
+
+从采暖总览查看当前最需要处理的一件事，在「运行分析 → 每日汇总」查看今天和此前 7 天。按温控器实际设定判断偏冷和超温，单独展示计划目标。按本地自然日保留今天和此前 30 天，无需 Recorder。助手不会调温、开关设备或发送通知。
+
+升级用户请核对采暖燃烧和生活热水燃烧两个独立来源。旧组合键和超温建议码有变化，见[面板说明](docs/DASHBOARD.md#只读采暖助手)和[升级说明](docs/DEPLOYMENT.md#升级到-v070)。
+
 ### 8. 采暖季开关（V0.4）
 
 `switch.cp_heating_season` —— 非采暖季把集成关掉，但不必卸载：
@@ -156,7 +172,7 @@ V0.2 在此之上增加**燃烧质量分级**（`cycling_quality`，只看采暖
 | **ON**（开季） | `observe` | 恢复监测与建议，**仍不写入** |
 
 - **ON 只回到观察模式，不会直接开始控制。** 按一下季节开关就开始写锅炉是个不该有的
-  行为；真正接管仍需你在控制模式里显式选择 `coordinate`。
+  行为。接管可在控制模式里选择 `coordinate`，也可从总览开启采暖。
 - **不碰锅炉自身的开关状态** —— 只收回"我们自己发出的"请求（集成只关闭自己打开的东西）。
 - 状态派生自控制模式，不独立存储，所以不会出现"季节说开、模式说暂停"的矛盾。
 - 控制模式持久化在配置项里，**夏天重启不会自己开始采暖**。
@@ -241,7 +257,7 @@ cp -r /tmp/climatepilot/custom_components/climatepilot /config/custom_components
 配置流程分 7 步：
 
 1. **系统名称**
-2. **热源** — 选择锅炉 `climate` 实体，以及可选的燃烧状态与供水温度传感器
+2. **热源** — 选择锅炉 `climate` 实体、可选的采暖和生活热水燃烧实体与供水温度传感器
 3. **设备语义核验** — 三项必须显式确认（见下）
 4. **室外温度** — 选择温度来源与过期判定
 5. **天气补偿曲线** — 两点线性曲线（温州湿式地暖初始建议：室外 0℃ → 45℃，15℃ → 40℃）
@@ -272,9 +288,9 @@ cp -r /tmp/climatepilot/custom_components/climatepilot /config/custom_components
 | `sensor.<system>_supply_temperature` | 锅炉供水温度读数 |
 | `sensor.<system>_burner_starts_24h` | 24 小时点火次数 |
 | `sensor.<system>_last_burn_duration` | 最近一次燃烧时长 |
-| `sensor.<system>_dominant_zone_combination` | 24 小时内占比最高的需求组合（无需求时 `none`） |
+| `sensor.<system>_dominant_zone_combination` | 24 小时主导需求组合分类，单区、多区、无请求或未知 |
 | `sensor.<system>_zone_combination_count` | 24 小时内出现过的不同需求组合数 |
-| `sensor.<system>_combinations_24h` | 组合 → 占比明细（JSON 属性） |
+| `sensor.<system>_combinations_24h` | 累计需求秒数、主导占比及匿名组合分类 |
 | `sensor.<system>_cycling_quality` | 采暖燃烧质量：良好 / 一般 / 偏差 / 未知 |
 | `sensor.<system>_unexplained_burns_24h` | 无任何分区需求却点火的次数 |
 | `sensor.<system>_return_temperature` | 回水温度（外贴探头，未装则 `unknown`） |
@@ -365,6 +381,11 @@ custom_components/climatepilot/
 ├── weather_compensator.py   # 天气补偿（纯引擎）
 ├── heat_source.py           # 热源状态机（纯引擎）
 ├── diagnostics_engine.py    # 燃烧统计与质量分级（纯引擎）
+├── daily_summary.py         # 本地自然日统计与周期归类
+├── advisor.py               # 只读分析与证据
+├── advisor_runtime.py       # 原始观测与配置快照
+├── advisor_store.py         # 助手独立存档
+├── advisor_api.py           # 按账号授权的面板读取
 ├── zone_combinations.py     # 区域组合分析（纯引擎，V0.2）
 ├── comfort_diagnostics.py   # 过热/欠温诊断（纯引擎，V0.2）
 ├── probe_monitor.py         # 探头可用性与 85℃ 哨兵（纯引擎，V0.3）
@@ -406,7 +427,7 @@ V0.2 增加的全部是**只读诊断**，不改变控制行为：
 
 | 能力 | 实体 | 说明 |
 |---|---|---|
-| **区域组合分析** | `dominant_zone_combination` / `zone_combination_count` / `combinations_24h` | 统计哪些房间在**同时**要热、组合多零碎；抖动会被抑制，短区间不单独计数 |
+| **区域组合分析** | `dominant_zone_combination` / `zone_combination_count` / `combinations_24h` | 共享匿名分类与总量，具名组合按权限展示；抖动会被抑制，短区间不单独计数 |
 | **舒适度诊断** | 每房间 `comfort_verdict` / `comfort_advice` / `overheating` / `underheating` | 分房间判断过热与欠温，并给出可执行的建议码 |
 | **燃烧质量分级** | `cycling_quality` / `unexplained_burns_24h` | 按采暖燃烧平均时长分级（≥600s 良好 / ≥300s 一般 / <300s 偏差）；生活热水**不参与**判定 |
 

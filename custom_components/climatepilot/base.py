@@ -15,7 +15,16 @@ from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import slugify
 
-from .const import DEFAULT_NAME, DOMAIN, MANUFACTURER, MODEL
+from .comfort_diagnostics import REASON_OTHER_ZONE_DEMANDING
+from .const import (
+    ADVICE_CHECK_ROOM_TEMPERATURE,
+    ADVICE_CHECK_SCHEDULE,
+    ADVICE_LOWER_SUPPLY,
+    DEFAULT_NAME,
+    DOMAIN,
+    MANUFACTURER,
+    MODEL,
+)
 from .models import ZoneState
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -173,6 +182,22 @@ class ClimatePilotZoneEntity(ClimatePilotEntity):
             KeyError: when the zone was removed from the options.
         """
         return self.coordinator.zones[self._zone_id]
+
+    @property
+    def public_comfort(self) -> dict[str, Any] | None:
+        """Only expose measurements attributable to this room's current binding."""
+        if not self.coordinator.comfort_source_trusted(self._zone_id):
+            return None
+        verdict = self.coordinator.comfort.get(self._zone_id)
+        if verdict is None:
+            return None
+        details = verdict.as_dict()
+        details["reason_codes"] = [
+            reason for reason in verdict.reason_codes if reason != REASON_OTHER_ZONE_DEMANDING
+        ]
+        if verdict.advice in (ADVICE_LOWER_SUPPLY, ADVICE_CHECK_SCHEDULE):
+            details["advice"] = ADVICE_CHECK_ROOM_TEMPERATURE
+        return details
 
     @property
     def device_info(self) -> DeviceInfo:

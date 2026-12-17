@@ -967,6 +967,19 @@ async def test_diagnostics_export_works_on_a_loaded_entry(hass):
     payload = await async_get_config_entry_diagnostics(hass, entry)
 
     assert payload["coordinator"] is not None
+    assert payload["zones"] == {} and payload["schedules"] == {}
+    assert LIVING not in str(payload)
+    from types import SimpleNamespace
+
+    from homeassistant.components.http import KEY_HASS_USER
+    from homeassistant.helpers.http import current_request
+
+    user = SimpleNamespace(is_admin=True, permissions=SimpleNamespace(check_entity=lambda *_: True))
+    token = current_request.set({KEY_HASS_USER: user})
+    try:
+        payload = await async_get_config_entry_diagnostics(hass, entry)
+    finally:
+        current_request.reset(token)
     assert "living_room" in payload["zones"]
     assert payload["zones"]["living_room"]["entity_id"] == LIVING
     # The export must be JSON-serialisable - HA writes it to a file.
@@ -996,6 +1009,21 @@ async def test_dashboard_markdown_renders_missing_and_live_values(hass):
 
     empty = render()
     assert "暂无状态变化" in empty and "暂无燃烧时长分布" in empty
+    assert "旧口径" in empty and "前一日最后一次巡检" in empty
+    assert "暂无组合报告" in empty
+    hass.states.async_set(
+        "sensor.cp_combinations_24h",
+        "0",
+        {
+            "evaluated": True,
+            "coverage_complete": False,
+            "current_key": "unknown",
+            "stats": [{"key": "private_room"}],
+        },
+    )
+    limited = render()
+    assert "请求覆盖不足" in limited and "当前请求未知" in limited
+    assert "private_room" not in limited
     hass.states.async_set(
         "sensor.cp_heating_state",
         "heating",
@@ -1044,7 +1072,11 @@ async def test_dashboard_markdown_renders_missing_and_live_values(hass):
         )
     )
     assert "event-10" not in live and all(str(n) in live for n in range(101, 107))
-    detail = next(card for card in cards if card.get("title") == "组合明细")
+    detail = next(card for card in cards if card.get("title") == "组合汇总")
+    assert {row["attribute"] for row in detail["entities"]} == {
+        "dominant_share", "has_dominant_mode", "current_key",
+        "total_demand_minutes", "dominant_threshold",
+    }
     assert {
         row["entity"] for row in detail["entities"] if row["attribute"] != "dominant_threshold"
     } == {"sensor.cp_combinations_24h"}

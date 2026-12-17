@@ -17,6 +17,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from homeassistant.components.http import KEY_HASS_USER
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.http import current_request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -72,6 +75,14 @@ def make_zone(zone_id: str = "living_room") -> ZoneState:
 def make_coordinator(**overrides) -> SimpleNamespace:
     zone = make_zone()
     coordinator = SimpleNamespace(
+        system_id="entry-1",
+        hass=MagicMock(
+            data={
+                er.DATA_REGISTRY: SimpleNamespace(
+                    async_get_entity_id=lambda _, __, key: f"sensor.{key}"
+                )
+            }
+        ),
         name="我的家",
         control_mode=CONTROL_MODE_OBSERVE,
         writes_enabled=False,
@@ -82,6 +93,7 @@ def make_coordinator(**overrides) -> SimpleNamespace:
         outdoor_entity="sensor.heweather_outside_temperature",
         heat_state=FSM_HEATING,
         timeline=deque(maxlen=30),
+        public_timeline=[],
         zones={"living_room": zone},
         zone_schedule=lambda zone_id: Schedule(slots=(ScheduleSlot(at=time(6, 0), setpoint=22.0),)),
         setpoint_source=lambda zone_id: "schedule",
@@ -155,6 +167,43 @@ def make_hass(coordinator) -> MagicMock:
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def admin_request():
+    user = SimpleNamespace(is_admin=True, permissions=SimpleNamespace(check_entity=lambda *_: True))
+    token = current_request.set({KEY_HASS_USER: user})
+    try:
+        yield
+    finally:
+        current_request.reset(token)
+
+
+@pytest.mark.parametrize("admin", [None, False, True])
+@pytest.mark.asyncio
+async def test_diagnostics_hide_private_data_without_all_room_permissions(admin):
+    coordinator = make_coordinator()
+    coordinator.timeline.append({"summary": "客厅正在要热"})
+    coordinator.public_timeline.append({"summary": "有房间正在要热"})
+    private = {"living_room": {"name": "客厅", "entity_id": "climate.living_room"}}
+    coordinator.diagnostics_snapshot["zones"] = private
+    entry = make_entry(zones=private)
+    entry.data["zones"] = private
+    user = SimpleNamespace(
+        is_admin=admin, permissions=SimpleNamespace(check_entity=lambda *_: False)
+    )
+    token = current_request.set({KEY_HASS_USER: user} if admin is not None else None)
+    try:
+        payload = await async_get_device_diagnostics(make_hass(coordinator), entry, MagicMock())
+        assert "客厅" not in str(payload) and "living_room" not in str(payload)
+        assert payload["timeline"] == coordinator.public_timeline
+        assert payload["diagnostics"]["burner"]["starts_24h"] == 4
+        assert coordinator.diagnostics_snapshot["zones"] == private
+        unloaded = await async_get_config_entry_diagnostics(make_hass(None), entry)
+        assert "living_room" not in str(unloaded)
+    finally:
+        current_request.reset(token)
+
+
+@pytest.mark.usefixtures("admin_request")
 @pytest.mark.asyncio
 async def test_diagnostics_include_the_decision_context():
     payload = await async_get_config_entry_diagnostics(make_hass(make_coordinator()), make_entry())
@@ -173,11 +222,12 @@ async def test_diagnostics_include_the_decision_context():
 @pytest.mark.asyncio
 async def test_diagnostics_include_full_timeline_in_chronological_order():
     events = [{"at": T0.isoformat(), "summary": f"事件 {index}"} for index in range(30)]
-    coordinator = make_coordinator(timeline=deque(events, maxlen=30))
+    coordinator = make_coordinator(timeline=deque(events, maxlen=30), public_timeline=events)
     payload = await async_get_config_entry_diagnostics(make_hass(coordinator), make_entry())
     assert payload["timeline"] == events
 
 
+@pytest.mark.usefixtures("admin_request")
 @pytest.mark.asyncio
 async def test_diagnostics_show_both_configured_and_device_ranges():
     """A support report must show why a target was clamped where it was."""
@@ -188,6 +238,7 @@ async def test_diagnostics_show_both_configured_and_device_ranges():
     assert zone["allowed_range"] == [16.0, 26.0]
 
 
+@pytest.mark.usefixtures("admin_request")
 @pytest.mark.asyncio
 async def test_diagnostics_include_manual_override_detail():
     zone = make_zone()
@@ -206,6 +257,7 @@ async def test_diagnostics_include_manual_override_detail():
     assert override["until"] is not None
 
 
+@pytest.mark.usefixtures("admin_request")
 @pytest.mark.asyncio
 async def test_diagnostics_include_pending_command_state():
     zone = make_zone()

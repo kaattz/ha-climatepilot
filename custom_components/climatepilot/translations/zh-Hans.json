@@ -10,10 +10,14 @@
       },
       "boiler": {
         "title": "热源",
+        "data_description": {
+          "burner_state_entity": "选择后即确认此实体只记录采暖燃烧。若无法区分采暖和生活热水，请留空。"
+        },
         "description": "选择锅炉/热泵的 climate 实体，以及用于诊断的燃烧状态与供回水温度传感器。外贴管道探头（V0.3）仅作监测输入，不承担锅炉安全功能。",
         "data": {
           "boiler_entity": "热源 climate 实体",
-          "burner_state_entity": "燃烧器状态传感器（可选）",
+          "burner_state_entity": "采暖燃烧状态传感器（可选）",
+          "dhw_burner_state_entity": "生活热水燃烧状态传感器（可选）",
           "return_temp_entity": "回水温度传感器（可选）",
           "supply_probe_entity": "外贴供水管探头（可选）"
         }
@@ -65,6 +69,8 @@
     },
     "error": {
       "boiler_not_found": "找不到该 climate 实体。",
+      "duplicate_burner": "采暖和生活热水不能使用同一燃烧实体。",
+      "invalid_burner": "请选择有效的燃烧状态传感器。",
       "boiler_unavailable": "该 climate 实体当前不可用。",
       "no_hvac_modes": "该实体没有报告任何 hvac_modes，无法确认可安全控制。",
       "outdoor_not_found": "找不到该温度传感器实体。",
@@ -139,14 +145,22 @@
       },
       "heat_source": {
         "title": "热源与天气补偿",
+        "data_description": {
+          "burner_state_entity": "新选实体即确认其用于采暖燃烧。仅保留原实体时，请核对用途后勾选确认。",
+          "burner_confirmed": "助手从保存生效时开始统计。更换热源并保留原传感器时，请先保存新热源，再确认传感器用途。",
+          "heating_reminder_weather_entity": "选择逐日预报后，采暖面板和 HA 通知中心会提醒你何时开地暖。启用后，能查看采暖状态的账号也能看到明后天最高温。留空关闭提醒。"
+        },
         "description": "三项核验全部通过后，协调模式才可控制热源。夜间偏移设为 0 时不降温。确认采暖燃烧后，室温微调每小时最多调整 1°C。冷热冲突时维持原修正，连续无欠温时正修正每天可回落 1°C。",
         "data": {
           "boiler_entity": "热源 climate 实体",
-          "burner_state_entity": "燃烧器状态传感器（可选）",
+          "burner_state_entity": "采暖燃烧状态传感器（可选）",
+          "burner_confirmed": "确认此实体用于采暖燃烧",
+          "dhw_burner_state_entity": "生活热水燃烧状态传感器（可选）",
           "return_temp_entity": "回水温度传感器（可选）",
           "supply_probe_entity": "外贴供水管探头（可选）",
           "outdoor_temperature_entity": "室外温度传感器（可选）",
           "outdoor_stale_minutes": "读数过期判定（分钟）",
+          "heating_reminder_weather_entity": "开暖提醒天气源（可选）",
           "weather_mode": "天气补偿模式",
           "outdoor_design": "设计室外温度",
           "outdoor_stop": "曲线终点室外温度",
@@ -198,9 +212,19 @@
       "zone_is_boiler": "热源实体不能同时作为房间温控器。",
       "zone_not_found": "找不到该房间温控器实体。",
       "boiler_not_found": "找不到该 climate 实体。",
+      "duplicate_burner": "采暖和生活热水不能使用同一燃烧实体。",
+      "invalid_burner": "请选择有效的燃烧状态传感器。",
+      "wrong_circuit": "生活热水回路不能确认为采暖燃烧。",
+      "busy": "采暖开关操作尚未结束。请稍后再保存。",
+      "revision_conflict": "配置已变更。请核对最新值。换绑后请重新确认采暖燃烧实体。",
+      "active_heat_request": "旧热源仍有采暖请求。请先关闭采暖季并确认请求已撤销后再更换热源。",
+      "storage_error": "无法保存当前采暖状态。配置未修改。",
+      "reload_failed": "重载失败，已恢复原配置。",
+      "rollback_failed": "原配置已还原。重载仍失败。请检查集成日志。",
       "boiler_unavailable": "该 climate 实体当前不可用。",
       "no_hvac_modes": "该实体没有报告任何 hvac_modes，无法确认可安全控制。",
       "outdoor_not_found": "找不到该温度传感器实体。",
+      "invalid_reminder_weather": "请选择支持逐日预报的天气实体。",
       "invalid_schedule": "日程格式无效，请使用 HH:MM=温度，用 / 或换行分隔。",
       "invalid_curve": "请检查曲线参数。冷天供水不能低于暖天供水。夜间偏移须在 −10 到 0°C 之间，步长为 0.5°C。",
       "invalid_feedback": "请检查室温闭环开关。最大修正幅度须在 1 到 6°C 之间，步长为 0.5°C。",
@@ -318,7 +342,13 @@
         "name": "手动覆盖剩余时间"
       },
       "dominant_zone_combination": {
-        "name": "主导需求组合"
+        "name": "主导需求组合",
+        "state": {
+          "single": "单区",
+          "multi": "多区",
+          "none": "未记录到明确请求",
+          "unknown": "请求资料不足"
+        }
       },
       "zone_combination_count": {
         "name": "需求组合种类数（24 小时）"
@@ -350,10 +380,9 @@
       "comfort_advice": {
         "name": "舒适建议",
         "state": {
-          "lower_supply_temperature": "下调供水温度",
+          "check_room_temperature": "核对房间温度",
           "raise_supply_temperature": "提高供水温度",
           "check_hydraulics_or_balancing": "检查水力平衡与阀门执行器",
-          "check_schedule_or_override": "检查日程或手动覆盖",
           "none": "无需处理"
         }
       },

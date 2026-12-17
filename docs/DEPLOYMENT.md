@@ -7,6 +7,25 @@
 
 ---
 
+## 升级到 v0.7.0
+
+升级前先检查引用以下状态、属性和事件的自动化。实体 ID 保持不变，升级不回填、不删除旧 Recorder 数据。历史仍可能按原权限读到具名明细。需要限制访问时请一并检查相关实体、历史和全屋汇总的权限。全屋平均室温、最高有效目标和房间计数保留，房间较少时可能推测个别房间的值。
+
+| 旧依赖 | 升级方法 |
+|---|---|
+| `dominant_zone_combination` 状态、`current_key`、`dominant_key` 中的房间名 | 改判 `single`、`multi`、`none`、`unknown`。无报告时 `evaluated=false` 且无组合键。需要特定房间时直接读获授权的 `binary_sensor.cp_<zone_id>_heat_request`，先排除未知和不可用 |
+| `combinations`、`stats`、全屋 `zone_sources` 和 `zone_reason_codes` | 共享实体已移除这些字段。自动化可读本房 `setpoint_source` 与 `effective_setpoint` 的 `reason_codes`。面板通过只读 WebSocket `climatepilot/advisor/get` 请求获授权明细 |
+| `comfort_advice` 的 `lower_supply_temperature`、`check_schedule_or_override` | 统一改判 `check_room_temperature`。移除依赖 `other_zone_demanding_heat` 的条件，用已获授权房间的请求实体判断 |
+| `summary`、`recent_events`、`climatepilot_decision`、`heating_controls.message` 的房名 | 共享文字改为通用描述。按事件类别、开关阶段和本房状态触发。开关错误详情由有权管理员在面板查看 |
+
+**确认来源。** 初次配置、集成选项或面板实体绑定均可选两路独立燃烧实体。升级时旧采暖绑定不自动确认为专用信号。管理员核实用途后可单独勾选确认并保存。新选专用采暖实体或确认旧实体时记录生效时间，换绑重计，跨确认周期不补点火。不能确定用途就留待核实。开关正在执行、等回读或余转时，等结束后再手动重试保存。
+
+**换绑与重载。** 从 HA 集成选项更换锅炉后，重新打开选项，核验新锅炉的三项条件。继续沿用原采暖燃烧实体时，也需重新确认用途。旧图表没有可信点火时刻的区间只显示水温曲线。更换温控器、独立请求来源或从缺少来源记录的版本升级后，相关房间的旧舒适度和具名组合要等旧样本退出 24 小时窗口、统计刷新后才恢复。总关部分失败后，重载相同绑定仍可查看失败详情并手动重试，不自动重发命令。
+
+**检查统计。** 运行分析使用本地自然日。旧 `sensor.cp_gas_today` 可能从前一日最后一次巡检起算。助手只用同一全屋气表的日界和最新可比读数，缺日界、换表或清零显示未知。独立存档 `.storage/climatepilot_advisor_<entry_id>` 保留今天和此前 30 天，日汇总不依赖 Recorder。读档失败时暂停保存，排查存储后重载集成。写入失败时暂不使用历史判断，后续保存成功后恢复。助手故障不阻塞采暖开关、原控制和开暖提醒。
+
+**查看权限。** 本房明细要求同时有该房有效目标、温控器和独立请求来源（如有）的读取权限。历史还核对采集时的来源，不可拆分的混合项隐藏。具名全屋明细需要相应全屋实体与涉及房间的权限。授权过期、断线或账号切换会撤下详情，前台最长 30 秒复核一次。
+
 ## 1. 先读这一段：这套系统可能造成什么后果
 
 ClimatePilot 会**写你的锅炉**。写错水温与写错启停一样危险。在开始之前，请确认你接受以下事实：
@@ -54,7 +73,7 @@ climate.<每个房间>:
 注意锅炉 `supported_features: 1`：它**不上报 `hvac_action`**。因此：
 - 锅炉自身不能作为"是否在加热"的判断依据；
 - 采暖需求必须来自**房间温控器**的 `hvac_action`，或专用的请求对象；
-- 燃烧统计应使用独立的燃烧状态传感器（林内集成提供 `sensor.heating_burning_state` / `sensor.hot_water_burning_state`，取值 `Standby` / `Heating Water` / `Burning` / `Error`）。
+- 分别选择采暖燃烧 `burner_state_entity` 和生活热水燃烧 `dhw_burner_state_entity`，例如 `sensor.heating_burning_state` 和 `sensor.hot_water_burning_state`。两项均可留空，不能指向同一实体。
 
 ### 2.2 三项设备语义核验（配置流程第 3 步）
 
@@ -90,7 +109,7 @@ climate.<每个房间>:
 
 | 检查项 | 在哪看 | 期望 |
 |---|---|---|
-| 决策是否合理 | `climate.<system>_thermostat` 属性 → `zone_reason_codes` / `zone_sources` | 每间房的来源符合预期（日程 / 手动 / 固定模式） |
+| 决策是否合理 | 采暖总览的房间行，或本房 `setpoint_source` 和 `effective_setpoint` 的 `reason_codes` | 每间房的来源符合预期（日程 / 手动 / 固定模式） |
 | 有效目标是否正确 | `sensor.<room>_effective_setpoint` | 等于你期望的温度，且落在允许范围内 |
 | 与 KNX 实际值是否一致 | 对比 `actual_setpoint`（实体属性）与面板显示 | 一致；不一致说明有回读延迟或写入回声未识别 |
 | 需求判定是否准确 | `sensor.<system>_active_zones`、`binary_sensor.<room>_heat_request` | 房间实际要热时该房间为 on；**`heat` 模式本身不算需求** |
@@ -254,7 +273,7 @@ unit_class:   temperature
 
 **设置 → 设备与服务 → ClimatePilot → ⋯ → 下载诊断**。
 
-导出内容包含：控制模式、每个房间的仲裁结果与原因码、手动覆盖详情、待确认命令状态、热源能力与判定、天气补偿结果、燃烧统计。**经纬度与任何名称含 secret/token/password 的字段会被脱敏。**
+导出包含控制、热源、天气补偿和燃烧汇总。能核验全房读取权限的管理员还可查看房间仲裁、手动覆盖、待确认命令与日程。时间线采用通用描述。对外分享前请检查配置和实体标识。
 
 报 issue 时请附上该文件 —— 原因码是定位问题的关键。
 
@@ -318,10 +337,9 @@ unit_class:   temperature
 
 ### 7.3 燃烧诊断
 
-- 短循环阈值默认 **300 秒**；
-- **默认仅告警**，不会凭统计值修改锅炉内部安全流程；
-- 生活热水燃烧**不计入**采暖短循环判定，但会在 `includes_dhw` 中标记 —— 避免把洗澡点火误判为地暖短循环；
-- 若你的设备只提供通用燃烧状态，统计会标记为「总燃烧次数，含可能的生活热水」。
+助手把短于配置时长（默认 300 秒）的完整采暖周期计作短烧。最近 7 个完整日展示短烧数、完整周期数和排除原因，最近 30 个完整日按同条件比较单区、多区计数。生活热水独立计时，故障、失联和归属不明的周期不充作完整采暖周期。没有实测标定前不判断频繁程度或哪组更容易短烧。
+
+旧统计与告警仍使用原来的燃烧来源。它们可能包含故障、失联中断或回路未核实的周期。`includes_dhw` 只反映原有分类，不能证明采暖实体已核实。
 
 ### 7.4 V0.2 诊断：怎么看、怎么处理
 
@@ -338,9 +356,9 @@ unit_class:   temperature
 
 | 实体 | 取值 | 看什么 |
 |---|---|---|
-| `sensor.<system>_dominant_zone_combination` | 组合键或 `none` | 24 小时内占比最高的需求组合，如 `living_room+master_bedroom` |
-| `sensor.<system>_zone_combination_count` | 整数 | 出现过多少种不同组合。**种类越多说明需求越零碎** |
-| `sensor.<system>_combinations_24h` | JSON（属性） | 组合 → 占比明细，定位具体是哪些房间在同时要热 |
+| `sensor.<system>_dominant_zone_combination` | `single` / `multi` / `none` / `unknown` | 按原主导组合的房间数量匿名分类 |
+| `sensor.<system>_zone_combination_count` | 整数 | 观测到的不同组合数 |
+| `sensor.<system>_combinations_24h` | 秒 | 累计需求时长，属性提供主导占比、匿名分类与请求覆盖情况 |
 | `sensor.<system>_cycling_quality` | `good` / `fair` / `poor` / `unknown` | 采暖燃烧质量分级，见 7.4.2 |
 | `sensor.<system>_unexplained_burns_24h` | 整数 | 24 小时内**没有任何分区要热**却点火的次数 |
 | `sensor.<room>_comfort_verdict` | `ok` / `overheating` / `underheating` / `unknown` | 该房间的舒适判定 |
@@ -354,38 +372,21 @@ unit_class:   temperature
 
 #### 7.4.2 `cycling_quality` 的 good / fair / poor 阈值
 
-分级只看**采暖燃烧**的平均单次时长（生活热水燃烧**不参与**判定，
-所以洗澡点火不会把地暖质量拉低）：
+旧分级按原来源的平均单次时长计算。排除明确识别的生活热水，未知类型沿用原计算。
 
 | 等级 | 判据 | 含义 |
 |---|---|---|
 | `good` | 平均单次燃烧 **≥ 600 秒** | 单次燃烧足够长，锅炉在稳定工况下运行 |
 | `fair` | 平均单次燃烧 **≥ 300 秒** 且 < 600 秒 | 偏短，值得观察 |
-| `poor` | 平均单次燃烧 **< 300 秒** | 典型短循环征兆：频繁启停、效率下降、部件磨损加快 |
-| `unknown` | 窗口内没有采暖燃烧 | 无数据，不是"良好" |
+| `poor` | 平均单次燃烧 **< 300 秒** | 平均周期偏短，需复核完整周期和观测范围 |
+| `unknown` | 缺少可分级的周期 | 暂无判断 |
 
 阈值来自 `const.py` 的 `DEFAULT_CYCLING_GOOD_SECONDS = 600.0` 与
-`DEFAULT_CYCLING_POOR_SECONDS = 300.0`。实体属性里的 `cycling_quality_reason`
+`DEFAULT_CYCLING_POOR_SECONDS = 300.0`。实体属性里的 `reason`
 会给出人类可读依据（例如 `average 245s over 6 heating burns`），
 **请以它为准**，不要只看等级字母。
 
-看到 `poor` 时的排查顺序：
-
-1. 先看 `sensor.<system>_zone_combination_count` 与 `combinations_24h`：
-   需求组合越零碎、切换越频繁，锅炉越容易被反复点火又熄火；
-2. 再看 `sensor.<system>_unexplained_burns_24h`：若明显 > 0，
-   说明有**不受集成的分区需求驱动**的点火（生活热水、锅炉自身逻辑、
-   或未纳入 ClimatePilot 的其它区域），这类点火不归集成管，
-   也不应该靠改补偿曲线去"修"；
-3. 最后才考虑调 7.2 的时间参数（加大需求消抖、延长最短停机）；
-4. **同时检查水力条件**——最小流量不足、旁通缺失同样会造成短循环，
-   那是硬件问题，软件参数改不掉。
-
-> 与 V0.1 的关系：`binary_sensor.<system>_short_cycle_alert` 的语义**未变**，
-> 仍然只看采暖与未知类型的燃烧、仍然**默认仅告警**。
-> `cycling_quality` 是同一批数据的"质量分级"视图，不是新的控制入口。
-> `sensor.<system>_unexplained_burns_24h` 与 V0.1 已有的
-> `burns_without_demand_24h` 是同一统计的显式命名，两个键都会保留。
+出现 `poor` 时，请对照来源、缺口和每日汇总中的完整周期。旧 `short_cycle_alert` 包含未知类型燃烧。`unexplained_burns_24h` 与 `burns_without_demand_24h` 保留相同统计。单次分级无法证明短烧成因。
 
 #### 7.4.3 `comfort_advice` 每个码该怎么处理
 
@@ -399,32 +400,16 @@ unit_class:   temperature
 
 | 建议码 | 含义 | 你该做什么 |
 |---|---|---|
-| `raise_supply_temperature` | 房间**在要热、但长期达不到目标**——这是**供热能力不足**的征兆 | 考虑**提高供水温度**（或先提 `supply_design` 曲线点）。这是唯一"改水温可能有用"的码 |
-| `check_hydraulics_or_balancing` | 房间**偏冷但没有在要热**——不是水温不够，而是**热没送到该房间** | **不要改水温**。检查该房间的**阀门 / 执行器是否真的打开**、KNX 输出与阀体动作是否一致、**水力平衡**是否把这一路压得太低、该房间的日程或模式是否根本没让它要热 |
-| `lower_supply_temperature` | 房间过热，**同时还有别的房间在要热** | 说明当前水温对其他房间偏高。可考虑**下调供水温度**或收窄补偿曲线；注意降温会影响还在要热的房间，改完要回看它们是否转为欠温 |
-| `check_schedule_or_override` | 房间过热，**且没有其它房间在要热** | 水温不是原因（没人要热时锅炉本不该工作）。检查**日程/固定模式**是否把目标设低了，或存在**手动覆盖**未恢复——看 `sensor.<room>_setpoint_source` 与 `sensor.<room>_override_remaining` |
-| `none` | 判定为 `ok`，或该房间无有效读数（`unknown`） | 无需处理 |
+| `raise_supply_temperature` | 原判定为持续偏冷且有请求 | 先核实实际设定、连续请求与供热记录 |
+| `check_hydraulics_or_balancing` | 原判定为偏冷且无请求 | 先检查本房的模式、请求信号与日程 |
+| `check_room_temperature` | 本房持续偏高 | 检查温控器设定、日程和手动覆盖 |
+| `none` | 暂无建议 | 结合判定状态区分达标和数据不足 |
 
-**两个最容易搞反的码**：
+以上是原有控制目标口径。助手另按实际设定判断，不能根据本房建议码推断其他房间的状态。
 
-- `check_hydraulics_or_balancing` **不是**"水温再高一点就好了"。
-  房间没在要热却偏冷，提高水温只会让**其它**房间过热，
-  该房间依然冷——问题在阀门、执行器或水力平衡。
-- `lower_supply_temperature` 与 `check_schedule_or_override` 的区别在于
-  **有没有别的房间在要热**：有人要热 → 可能是水温偏高；
-  没人要热 → 一定是日程或手动覆盖的问题，与水温无关。
+#### 7.4.4 需求组合的读法
 
-#### 7.4.4 组合零碎时的读法
-
-`sensor.<system>_zone_combination_count` 持续偏高（例如一天内十几种组合）
-说明各房间需求高度不同步。这本身不是故障，但会：
-
-- 让锅炉点火次数上升、单次燃烧变短（`cycling_quality` 转 `fair`/`poor`）；
-- 让"主导组合"的占比变低，说明**不存在稳定的主力采暖时段**。
-
-若 `dominant_zone_combination` 为 `none` 且 `active_zones` 长期为 0，
-请对照第 3.1 节复查需求判定（`hvac_action` 是否可靠），
-而不是去动水温参数。
+`current_key` 在至少两间明确请求时为 `multi`。只有一间明确请求、其他状态有未知时为 `unknown`。其余都已知无请求才为 `single`。全部明确无请求才为 `none`。主导组合按原主导组分类，种类数与占比保留原值。历史覆盖不足时，空名单只代表未记录到明确请求。组合多寡本身不能说明短烧原因。
 
 ### 7.5 V0.3 探头诊断：怎么看、怎么处理
 

@@ -232,6 +232,16 @@ class HeatSourceStateMachine:
         """True while our own heat request is still outstanding."""
         return self._heat_requested
 
+    @property
+    def last_off_at(self) -> datetime | None:
+        """Time of the last revoke decision, not an acknowledgement from the boiler."""
+        return self._last_off_at
+
+    @property
+    def pump_overrun(self) -> float:
+        """Configured post-circulation interval in seconds."""
+        return self._config.pump_overrun
+
     def note_revoke_failed(self) -> None:
         """Restore our request flag when an issued revoke write failed.
 
@@ -335,13 +345,12 @@ class HeatSourceStateMachine:
                 self._prepare_started_at = None
 
         if active:
-            # Already heating: keep the request asserted (mode may have been
-            # changed externally) and publish the supply target.
-            if self._heat_requested or self._state == FSM_HEATING:
+            # External heat can accept a supply target without transferring
+            # mode ownership. If it ends, prepare before requesting heat.
+            if self._heat_requested or (
+                self._state == FSM_HEATING and boiler_mode == HVAC_MODE_HEAT
+            ):
                 self._state = FSM_HEATING
-                self._heat_requested = True
-                if self._heat_started_at is None:
-                    self._heat_started_at = now
                 return self._heating_decision(boiler_mode, supply)
 
             if self._demand_on_since is None:
@@ -406,7 +415,6 @@ class HeatSourceStateMachine:
                 )
 
             self._state = FSM_HEATING
-            self._heat_requested = True
             self._heat_started_at = now
             self._prepare_started_at = None
             return self._heating_decision(boiler_mode, supply)
@@ -552,11 +560,11 @@ class HeatSourceStateMachine:
     ) -> HeatSourceDecision:
         target_supply, clamp_reasons = self._clamp_supply(supply)
         reasons = (*extra_reasons, *clamp_reasons)
-        self._heat_requested = True
         if self._heat_started_at is None:
             self._heat_started_at = self._last_now
 
         if boiler_mode != HVAC_MODE_HEAT:
+            self._heat_requested = True
             return _decision(
                 FSM_HEATING,
                 DECISION_REQUEST_HEAT,

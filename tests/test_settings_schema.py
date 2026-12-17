@@ -1,6 +1,7 @@
 """Panel settings round trips and validation without starting a config flow."""
 
 from copy import deepcopy
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -8,6 +9,7 @@ from homeassistant.core import State
 from homeassistant.helpers import entity_registry as er
 
 from custom_components.climatepilot import options_flow as form
+from custom_components.climatepilot import settings_schema
 from custom_components.climatepilot.settings_schema import apply_settings, export_settings
 
 BOILER = "climate.boiler"
@@ -59,6 +61,67 @@ def test_empty_defaults_and_noop(hass):
     assert apply_settings(hass, config, fields) == config
 
 
+def test_burner_confirmation_belongs_to_one_binding_and_instant(hass, config):
+    fields = export_settings(hass, config)
+    assert fields["burner_confirmed"] is False
+    assert fields["dhw_burner_state_entity"] is None
+    assert "burner_confirmation" not in apply_settings(hass, config, {**fields, "night_offset": -1})
+    now = datetime.now(UTC)
+    confirmed = apply_settings(hass, config, {"burner_confirmed": True})
+    instant = settings_schema.burner_confirmed_at(confirmed)
+    assert now <= instant <= datetime.now(UTC)
+    assert "burner_confirmed" not in confirmed
+    assert export_settings(hass, confirmed)["burner_confirmed"] is True
+    assert apply_settings(hass, confirmed, export_settings(hass, confirmed)) == confirmed
+    assert settings_schema.burner_confirmed_at({**confirmed, "burner_circuit": "dhw"}) is None
+    changed = apply_settings(
+        hass, confirmed, {"boiler_entity": "climate.other", "burner_confirmed": True}
+    )
+    assert settings_schema.burner_confirmed_at(changed) is None
+    restored = apply_settings(hass, changed, {"boiler_entity": BOILER})
+    assert settings_schema.burner_confirmed_at(restored) is None
+    revoked = apply_settings(hass, confirmed, {"burner_confirmed": False})
+    assert settings_schema.burner_confirmed_at(revoked) is None
+    with pytest.raises(ValueError):
+        apply_settings(hass, config, {"burner_confirmation": confirmed["burner_confirmation"]})
+
+
+def test_burner_roles_accept_plain_sensors_and_never_overlap(hass, config):
+    for entity in ["sensor.heat", "sensor.water"]:
+        hass.states[entity] = State(entity, "off")
+    roles = {"burner_state_entity": "sensor.heat", "dhw_burner_state_entity": "sensor.water"}
+    updated = apply_settings(hass, config, roles)
+    assert settings_schema.burner_confirmed_at(updated) is not None
+    assert export_settings(hass, updated)["dhw_burner_state_entity"] == "sensor.water"
+    with pytest.raises(ValueError, match="同一"):
+        apply_settings(hass, updated, {"dhw_burner_state_entity": "sensor.heat"})
+    cleared = apply_settings(hass, updated, {"burner_state_entity": None})
+    assert settings_schema.burner_confirmed_at(cleared) is None
+    assert cleared["dhw_burner_state_entity"] == "sensor.water"
+
+
+def test_reminder_source_roundtrip_rebind_and_clear(hass, config):
+    key = "heating_reminder_weather_entity"
+    config["outdoor_temperature_entity"] = "sensor.out"
+    assert export_settings(hass, config)[key] is None
+    current = config
+    for source in ("weather.home", "weather.other"):
+        hass.states[source] = State(source, "rainy", {"supported_features": 1})
+        current = apply_settings(hass, current, {key: source})
+        assert current == {**config, key: source}
+        del hass.states[source]
+        assert apply_settings(hass, current, export_settings(hass, current)) == current
+    assert apply_settings(hass, current, {key: ""}) == {**config, key: None}
+
+
+@pytest.mark.parametrize("features", [0, 2, 4, None, "1", True, -1])
+def test_reminder_rejects_missing_or_invalid_daily_support(hass, config, features):
+    source = "weather.bad"
+    hass.states[source] = State(source, "rainy", {"supported_features": features})
+    with pytest.raises(ValueError, match="逐日预报"):
+        apply_settings(hass, config, {"heating_reminder_weather_entity": source})
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_feedback_switch_is_preserved_and_reverse_slope_rejected(hass, config, enabled):
     config["weather_feedback_enabled"] = enabled
@@ -102,6 +165,14 @@ def test_heat_source_verification_requires_explicit_values(hass, config):
     updated = apply_settings(hass, updated, {**VERIFIED, "weather_mode": "suggest"})
     assert all(updated[key] for key in form.VERIFY_KEYS)
     assert updated["weather_mode"] == "suggest"
+
+
+def test_existing_burner_cannot_be_confirmed_while_replacing_the_boiler(hass, config):
+    change = {"boiler_entity": "climate.other", "burner_confirmed": True}
+    updated = apply_settings(hass, config, change)
+    assert settings_schema.burner_confirmed_at(updated) is None
+    confirmed = apply_settings(hass, updated, {"burner_confirmed": True})
+    assert settings_schema.burner_confirmed_at(confirmed) is not None
 
 
 def test_edit_every_non_room_group(hass, config):

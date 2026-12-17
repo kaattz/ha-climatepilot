@@ -24,7 +24,11 @@ MODEL: Final = "Heating Coordinator"
 CONF_SYSTEM_NAME: Final = "system_name"
 CONF_BOILER_ENTITY: Final = "boiler_entity"
 CONF_OUTDOOR_TEMP_ENTITY: Final = "outdoor_temperature_entity"
+CONF_HEATING_REMINDER_WEATHER_ENTITY: Final = "heating_reminder_weather_entity"
 CONF_BURNER_STATE_ENTITY: Final = "burner_state_entity"
+CONF_DHW_BURNER_STATE_ENTITY: Final = "dhw_burner_state_entity"
+CONF_BURNER_CONFIRMATION: Final = "burner_confirmation"
+CONF_BURNER_CONFIRMED: Final = "burner_confirmed"  # Form field only.
 #: Which hydraulic circuit the burner-state sensor watches. The Rinnai
 #: integration exposes one burner sensor per circuit using the *same* value
 #: vocabulary ("Standby" / "Heating Water" / "Burning" / "Error"), so the raw
@@ -281,6 +285,7 @@ ADVICE_LOWER_SUPPLY: Final = "lower_supply_temperature"
 ADVICE_RAISE_SUPPLY: Final = "raise_supply_temperature"
 ADVICE_CHECK_HYDRAULICS: Final = "check_hydraulics_or_balancing"
 ADVICE_CHECK_SCHEDULE: Final = "check_schedule_or_override"
+ADVICE_CHECK_ROOM_TEMPERATURE: Final = "check_room_temperature"
 ADVICE_NONE: Final = "none"
 
 #: Reason code for "the room sits below its target but nothing is calling for

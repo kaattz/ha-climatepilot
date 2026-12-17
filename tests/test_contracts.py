@@ -163,8 +163,7 @@ def test_v02_state_translations_match_the_constants_exactly():
     """
     from custom_components.climatepilot.const import (
         ADVICE_CHECK_HYDRAULICS,
-        ADVICE_CHECK_SCHEDULE,
-        ADVICE_LOWER_SUPPLY,
+        ADVICE_CHECK_ROOM_TEMPERATURE,
         ADVICE_NONE,
         ADVICE_RAISE_SUPPLY,
         COMFORT_OK,
@@ -178,6 +177,7 @@ def test_v02_state_translations_match_the_constants_exactly():
     )
 
     expected = {
+        "dominant_zone_combination": {"single", "multi", "none", "unknown"},
         "comfort_verdict": {
             COMFORT_OK,
             COMFORT_OVERHEATING,
@@ -185,10 +185,9 @@ def test_v02_state_translations_match_the_constants_exactly():
             COMFORT_UNKNOWN,
         },
         "comfort_advice": {
-            ADVICE_LOWER_SUPPLY,
+            ADVICE_CHECK_ROOM_TEMPERATURE,
             ADVICE_RAISE_SUPPLY,
             ADVICE_CHECK_HYDRAULICS,
-            ADVICE_CHECK_SCHEDULE,
             ADVICE_NONE,
         },
         "cycling_quality": {QUALITY_GOOD, QUALITY_FAIR, QUALITY_POOR, QUALITY_UNKNOWN},
@@ -337,6 +336,8 @@ def test_chinese_translation_is_actually_chinese():
 # ---------------------------------------------------------------------------
 
 PURE_ENGINES = [
+    "advisor.py",
+    "daily_summary.py",
     "const.py",
     "models.py",
     "temperature_arbiter.py",
