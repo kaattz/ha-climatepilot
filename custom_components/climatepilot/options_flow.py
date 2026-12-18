@@ -20,6 +20,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from datetime import UTC, datetime
 from datetime import time as dt_time
+from math import isfinite
 from typing import Any, Final
 
 import voluptuous as vol
@@ -110,6 +111,7 @@ from .const import (
     ZONE_MODE_AUTO,
     ZONE_MODES,
 )
+from .daytime_settings import valid_target
 from .models import DEFAULT_SLOTS, Schedule, ScheduleSlot, WeatherCurve
 from .temperature_arbiter import FIXED_MODE_FALLBACK
 
@@ -263,7 +265,8 @@ DIVERGENCE_HIGH: Final = 30.0
 #: equals sign a Chinese IME produces as well as ASCII ``=``; a decimal comma is
 #: accepted for the same reason. Both are load-bearing, hence the noqa.
 _SCHEDULE_ITEM = re.compile(
-    r"^(?P<hour>\d{1,2}):(?P<minute>\d{2})\s*[=＝]\s*(?P<setpoint>-?\d+(?:[.,]\d+)?)$"  # noqa: RUF001
+    r"^(?P<hour>\d{1,2}):(?P<minute>\d{2})\s*[=＝]\s*"  # noqa: RUF001
+    r"(?P<setpoint>-?\d+(?:[.,]\d+)?)(?P<weather>@weather)?$"
 )
 _SCHEDULE_SPLIT = re.compile(r"[\n/;]+")
 
@@ -457,7 +460,7 @@ def update_burner_confirmation(original: Mapping[str, Any], options: dict[str, A
         options[CONF_BURNER_CONFIRMATION] = None
 
 
-def supports_daily_forecast(hass: HomeAssistant, entity_id: str) -> bool:
+def supports_forecast(hass: HomeAssistant, entity_id: str, feature: WeatherEntityFeature) -> bool:
     """Check the selected entity's capability without fetching a forecast."""
     if not isinstance(entity_id, str) or not entity_id.startswith("weather."):
         return False
@@ -467,8 +470,13 @@ def supports_daily_forecast(hass: HomeAssistant, entity_id: str) -> bool:
         isinstance(features, int)
         and not isinstance(features, bool)
         and features > 0
-        and bool(features & WeatherEntityFeature.FORECAST_DAILY)
+        and bool(features & feature)
     )
+
+
+def supports_daily_forecast(hass: HomeAssistant, entity_id: str) -> bool:
+    """Daily reminder forecasts are independent of hourly room adjustment."""
+    return supports_forecast(hass, entity_id, WeatherEntityFeature.FORECAST_DAILY)
 
 
 def error_key_for_climate(hass: HomeAssistant, entity_id: str) -> str | None:
@@ -594,7 +602,7 @@ def zone_choices(config: Mapping[str, Any]) -> list[selector.SelectOptionDict]:
 # Schedule text <-> models.Schedule
 # ---------------------------------------------------------------------------
 def parse_schedule_text(text: str | None) -> tuple[ScheduleSlot, ...]:
-    """Parse ``HH:MM=温度`` items separated by ``/``, ``;`` or newlines.
+    """Parse ``HH:MM=温度`` with an optional ``@weather`` suffix.
 
     Returns the slots sorted by time; on a repeated time the last entry wins.
     Empty text resets to :data:`models.DEFAULT_SLOTS`, because
@@ -608,7 +616,7 @@ def parse_schedule_text(text: str | None) -> tuple[ScheduleSlot, ...]:
     if not raw:
         return DEFAULT_SLOTS
 
-    parsed: dict[dt_time, float] = {}
+    parsed: dict[dt_time, ScheduleSlot] = {}
     for item in _SCHEDULE_SPLIT.split(raw):
         item = item.strip()
         if not item:
@@ -620,12 +628,17 @@ def parse_schedule_text(text: str | None) -> tuple[ScheduleSlot, ...]:
         minute = int(match.group("minute"))
         if hour > 23 or minute > 59:
             raise ScheduleFormatError(item)
-        parsed[dt_time(hour, minute)] = float(match.group("setpoint").replace(",", "."))
+        at = dt_time(hour, minute)
+        value = float(match.group("setpoint").replace(",", "."))
+        weather = bool(match.group("weather"))
+        if not isfinite(value) or (weather and not valid_target(value)):
+            raise ScheduleFormatError(item)
+        parsed[at] = ScheduleSlot(at=at, setpoint=value, weather=weather)
 
     if not parsed:
         raise ScheduleFormatError(raw)
 
-    return tuple(ScheduleSlot(at=at, setpoint=parsed[at]) for at in sorted(parsed))
+    return tuple(sorted(parsed.values()))
 
 
 def schedule_config(slots: tuple[ScheduleSlot, ...]) -> dict[str, Any]:
@@ -635,7 +648,21 @@ def schedule_config(slots: tuple[ScheduleSlot, ...]) -> dict[str, Any]:
 
 def format_schedule_text(slots: tuple[ScheduleSlot, ...]) -> str:
     """Render slots back into editable ``HH:MM=温度`` text."""
-    return " / ".join(f"{slot.at.strftime('%H:%M')}={slot.setpoint:g}" for slot in slots)
+    return " / ".join(
+        f"{slot.at:%H:%M}={slot.setpoint:g}{'@weather' if slot.weather else ''}" for slot in slots
+    )
+
+
+def has_weather_slot(zone: Mapping[str, Any]) -> bool:
+    """The room schedule is the single source of weather participation."""
+    return any(slot.weather for slot in Schedule.from_dict(zone.get(CONF_ZONE_SCHEDULE)).slots)
+
+
+def needs_weather_slot(config: Mapping[str, Any]) -> bool:
+    """Check this on both save paths so removing rooms cannot orphan an active strategy."""
+    return (config.get("daytime") or {}).get("mode", "off") != "off" and not any(
+        has_weather_slot(zone) for zone in zone_entries(config)
+    )
 
 
 def zone_schedule_text(zone: Mapping[str, Any]) -> str:
@@ -1164,6 +1191,7 @@ class ClimatePilotOptionsFlow(OptionsFlowWithReload):
     async def _save(self, step: str) -> ConfigFlowResult:
         """Do not allow a settings reload to interrupt a heating switch."""
         from .panel_settings import async_save_options, heating_busy
+        from .settings_schema import check_companion
 
         entry = self.config_entry
         failure = None
@@ -1178,9 +1206,20 @@ class ClimatePilotOptionsFlow(OptionsFlowWithReload):
             and not self._refresh_draft()
         ):
             failure = "revision_conflict"
+        if not failure and step in (STEP_ZONES, STEP_SCHEDULE) and needs_weather_slot(self.config):
+            # Retrying after a rejected removal must retain the original room
+            # identities, weather slots and sun exposure settings.
+            self.config[CONF_ZONES] = deepcopy(zone_entries(self._original))
+            failure = "daytime_schedule_required"
         if not failure:
             options = deepcopy(self.config)
             update_burner_confirmation(self._original, options)
+            try:
+                check_companion(self.hass, self._original, options)
+            except ValueError:
+                self._working = deepcopy(self._original)
+                failure = "companion_conflict"
+        if not failure:
             if entry.state is ConfigEntryState.NOT_LOADED:
                 return self.async_create_entry(title="", data=options)
             error = await async_save_options(self.hass, entry, self._revision, options)
@@ -1233,7 +1272,7 @@ class ClimatePilotOptionsFlow(OptionsFlowWithReload):
             for zone in zone_entries(self._working)
             if zone.get(CONF_ZONE_ENTITY)
         }
-        taken: set[str] = set()
+        taken = {zone[CONF_ZONE_ID] for zone in existing.values() if zone.get(CONF_ZONE_ID)}
         zones: list[dict[str, Any]] = []
         for entity_id in selected:
             zone = existing.get(entity_id)
@@ -1332,7 +1371,10 @@ class ClimatePilotOptionsFlow(OptionsFlowWithReload):
                 _LOGGER.debug("climatepilot: rejected schedule item %r", err)
                 errors[CONF_ZONE_SLOTS] = "invalid_schedule"
             else:
-                zone[CONF_ZONE_SCHEDULE] = schedule_config(slots)
+                if user_input.get(CONF_ZONE_SLOTS) != zone_schedule_text(zone):
+                    zone[CONF_ZONE_SCHEDULE] = schedule_config(slots)
+                    if not any(slot.weather for slot in slots):
+                        zone.pop("sun_exposed", None)
                 return await self._save(STEP_SCHEDULE)
 
         current = zone_schedule_text(zone)

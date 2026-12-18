@@ -269,6 +269,31 @@ async def test_reminder_source_requires_admin_and_rolls_back_on_reload_failure(h
     assert entry.options == before
 
 
+async def test_companion_settings_require_admin_and_reject_stale_drafts(hass, entry):
+    client = Client(hass)
+    draft = (await client.call(GET))["result"]
+    assert draft["settings"]["companion"]["mode"] == "off"
+    selection = {
+        "mode": "sync",
+        "zone_id": "living_room",
+        "trigger_ids": ["master_bedroom"],
+        "sun_guard": False,
+    }
+    draft["settings"] = {"companion": selection}
+    regular = Client(hass, admin=False)
+    assert (await regular.call(SAVE, **draft))["error"]["code"] == "unauthorized"
+    assert "companion" not in entry.options
+    result = (await client.call(SAVE, **draft))["result"]
+    assert result["settings"]["companion"] == entry.options["companion"]
+    assert entry.options["companion"]["mode"] == "sync"
+    assert entry.options["aux_load"]["enabled"] is True
+    assert (await client.call(SAVE, **draft))["error"]["code"] == "revision_conflict"
+    result["settings"] = {"companion": {"mode": "off"}}
+    with patch.object(hass.config_entries, "async_reload", side_effect=[False, True]):
+        assert (await client.call(SAVE, **result))["error"]["code"] == "reload_failed"
+    assert entry.options["companion"]["mode"] == "sync"
+
+
 async def test_no_implicit_entry_choice_when_ambiguous_or_unloaded(hass, entry):
     client = Client(hass)
     request = {"entry_id": entry.entry_id, "revision": "r1", "on": False}

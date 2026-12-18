@@ -10,7 +10,7 @@ by [HomeAxis](https://github.com/kaattz)
 
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://github.com/hacs/integration)
 [![HA Version](https://img.shields.io/badge/Home%20Assistant-2025.1%2B-18BCF2.svg)](https://www.home-assistant.io/)
-[![Version](https://img.shields.io/badge/version-0.7.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.8.0-blue.svg)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 > **v0.5.0 — 已在一台实机上以「观察模式」运行，但观察期未满、未经完整采暖季验证。**
@@ -155,6 +155,10 @@ KNX 面板没有 HA 用户身份，因此不能用 `context.user_id` 判断手�
 管理员在「采暖总览 → 参数与实体 → 实体绑定」选择支持逐日预报的**开暖提醒天气源**并保存。默认关闭，选回「未绑定」即可停用。
 
 所有房间地暖都已关闭、全屋平均室温不超过 18℃，且明后天最高温都不超过 12℃ 时，面板会建议开暖，HA 通知中心同一轮降温只提醒一次。是否开启由你决定。详见[开暖提醒](docs/DASHBOARD.md#开暖提醒)。
+
+### 天气调温与陪伴供暖（v0.8.0）
+
+管理员在「参数与实体 → 采暖策略」设置房间日程、天气调温、陪伴供暖及锅炉供水。两项新策略默认关闭，保留原日程和供水曲线。天气调温可先仅预览。陪伴供暖可按单间请求同步参与，或在采暖反复短烧时尝试加入。温控器仍需自行发出供暖请求，未检测到请求时会撤销试调。参见[设置与保护条件](docs/DASHBOARD.md#采暖策略)。
 
 ### 只读采暖助手（v0.7.0）
 
@@ -311,7 +315,7 @@ cp -r /tmp/climatepilot/custom_components/climatepilot /config/custom_components
 |---|---|
 | `select.<room>_control_mode` | 自动 / 舒适 / 节能 / 外出 / 手动 |
 | `sensor.<room>_effective_setpoint` | 仲裁后的唯一目标 |
-| `sensor.<room>_setpoint_source` | 手动覆盖 / 固定模式 / 日程 / 寒潮修正 / 辅助负载 / 缺省 |
+| `sensor.<room>_setpoint_source` | 手动覆盖 / 固定模式 / 日程 / 天气调温 / 陪伴供暖 / 寒潮修正 / 辅助负载 / 缺省 |
 | `sensor.<room>_zone_temperature` | 房间温度 |
 | `sensor.<room>_override_remaining` | 手动覆盖剩余时间 |
 | `sensor.<room>_comfort_verdict` | 舒适判定：正常 / 过热 / 欠温 / 未知 |

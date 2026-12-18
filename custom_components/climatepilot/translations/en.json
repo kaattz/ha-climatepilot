@@ -138,7 +138,7 @@
       },
       "schedule": {
         "title": "Room schedule",
-        "description": "One entry as HH:MM=temperature, separated by / or newlines, e.g. 06:00=22 / 09:00=19 / 17:00=22 / 23:00=20. Leave empty to restore the default schedule (06:00=22 / 09:00=19 / 17:00=22 / 23:00=20).",
+        "description": "Separate HH:MM=temperature entries with / or newlines. For example, 06:00=22 / 09:00=19@weather / 17:00=22 sets a 19°C minimum for weather adjustment from 09:00 to 17:00. Enable weather adjustment in the ClimatePilot panel. Leave blank to restore the default fixed schedule (06:00=22 / 09:00=19 / 17:00=22 / 23:00=20).",
         "data": {
           "slots": "Schedule"
         }
@@ -225,7 +225,9 @@
       "no_hvac_modes": "The entity reports no hvac_modes, so safe control cannot be confirmed.",
       "outdoor_not_found": "That temperature sensor could not be found.",
       "invalid_reminder_weather": "Choose a weather entity that supports daily forecasts.",
-      "invalid_schedule": "Invalid schedule. Use HH:MM=temperature separated by / or newlines.",
+      "invalid_schedule": "Use HH:MM=temperature separated by / or newlines. An optional @weather suffix uses a minimum of 5–35°C in 0.5°C steps.",
+      "daytime_schedule_required": "Keep at least one weather-adjusted period or turn off weather adjustment in the ClimatePilot panel first.",
+      "companion_conflict": "This change conflicts with the companion rooms, temperature limit or source bindings. Update or disable companion heating in the ClimatePilot panel first.",
       "invalid_curve": "Check the curve settings. Cold-weather supply must be at least as high as mild-weather supply. Choose a night offset from −10 to 0 °C in 0.5 °C steps.",
       "invalid_feedback": "Check the room feedback switch and choose a limit from 1 to 6 °C in 0.5 °C steps.",
       "invalid_range": "The allowed minimum must be lower than the allowed maximum.",
@@ -284,7 +286,7 @@
       "burner_starts_24h": {"name": "Burner starts (24 h)"},
       "last_burn_duration": {"name": "Last burn duration"},
       "effective_setpoint": {"name": "Effective setpoint"},
-      "setpoint_source": {"name": "Setpoint source", "state": {"manual": "Manual override", "fixed_mode": "Fixed mode", "schedule": "Schedule", "cold_adjustment": "Cold-snap adjustment", "aux_load": "Auxiliary load", "fallback": "Fallback"}},
+      "setpoint_source": {"name": "Setpoint source", "state": {"manual": "Manual override", "fixed_mode": "Fixed mode", "schedule": "Schedule", "daytime": "Weather adjustment", "companion": "Companion heating", "cold_adjustment": "Cold-snap adjustment", "aux_load": "Auxiliary load", "fallback": "Fallback"}},
       "zone_temperature": {"name": "Room temperature"},
       "override_remaining": {"name": "Manual override remaining"},
       "dominant_zone_combination": {"name": "Dominant zone combination", "state": {"single": "Single zone", "multi": "Multiple zones", "none": "No confirmed demand recorded", "unknown": "Insufficient demand data"}},

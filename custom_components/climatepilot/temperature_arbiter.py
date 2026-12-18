@@ -33,18 +33,22 @@ from .const import (
     OVERRIDE_NEXT_SCHEDULE,
     OVERRIDE_POLICIES,
     REASON_COLD_ADJUSTMENT,
+    REASON_DAYTIME,
     REASON_MANUAL_OVERRIDE,
     REASON_RANGE_CLAMP,
     SOURCE_COLD_ADJUSTMENT,
+    SOURCE_DAYTIME,
     SOURCE_FALLBACK,
     SOURCE_FIXED_MODE,
     SOURCE_MANUAL,
     SOURCE_SCHEDULE,
+    ZONE_MODE_AUTO,
     ZONE_MODE_AWAY,
     ZONE_MODE_COMFORT,
     ZONE_MODE_ECO,
     ZONE_MODE_MANUAL,
 )
+from .daytime_settings import floor_on_device
 from .models import ManualOverride, Schedule, SetpointDecision, ZoneState
 
 #: Fixed-mode targets are deliberately *relative* defaults; the options flow
@@ -95,6 +99,8 @@ class TemperatureArbiter:
         now: datetime,
         *,
         schedule: Schedule | None = None,
+        daytime_target: float | None = None,
+        daytime_fallback: bool = False,
         cold_adjustment: float = 0.0,
         aux_delta: float = 0.0,
     ) -> SetpointDecision:
@@ -121,6 +127,29 @@ class TemperatureArbiter:
         # --- P2 / P3: base target ----------------------------------------
         base, source, base_reasons = self._base_target(zone, schedule, now)
         reasons.extend(base_reasons)
+
+        # Only an opted-in slot can delegate its target. The configured
+        # schedule remains the floor and the key for manual override expiry.
+        if (
+            (daytime_target is not None or daytime_fallback)
+            and zone.mode == ZONE_MODE_AUTO
+            and schedule
+        ):
+            slot = schedule.active_slot(now)
+            if slot and slot.weather:
+                # Off and preview retain the original schedule rounding. Only
+                # automatic weather slots promise an actual minimum, including
+                # the fallback when the forecast is insufficient.
+                base = floor_on_device(base, zone.target_step)
+                target = max(base, daytime_target) if daytime_target is not None else base
+                return self._finalize(
+                    zone,
+                    value=target,
+                    base=base,
+                    source=SOURCE_DAYTIME if daytime_target is not None else SOURCE_SCHEDULE,
+                    reasons=[REASON_DAYTIME] if daytime_target is not None else [],
+                    adjustment_delta=target - base,
+                )
 
         # --- P4: automatic adjustments (never on a manual override) -------
         delta = 0.0

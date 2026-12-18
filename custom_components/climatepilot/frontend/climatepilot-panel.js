@@ -198,6 +198,7 @@ const css = `
 const paths = {
   menu: "M2 5h20M2 12h20M2 19h20",
   radiator: "M7 5c-1-1 1-2 0-3m5 3c-1-1 1-2 0-3m5 3c-1-1 1-2 0-3M5 8h14q2 0 2 2v9q0 2-2 2H5q-2 0-2-2v-9q0-2 2-2Zm3 0v13m4-13v13m4-13v13",
+  sun: "M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0ZM12 1v2m0 18v2M1 12h2m18 0h2M4 4l1.6 1.6m12.8 12.8L20 20M4 20l1.6-1.6M18.4 5.6 20 4",
   thermometer: "M9.5 14V5a2.5 2.5 0 0 1 5 0v9a4.5 4.5 0 1 1-5 0ZM12 10v7",
   calendar: "M6 5h12q2 0 2 2v12q0 2-2 2H6q-2 0-2-2V7q0-2 2-2ZM8 3v4m8-4v4M4 10h16",
   sliders: "M4 7h3m4 0h9M4 12h10m4 0h2M4 17h5m4 0h7M7 7a2 2 0 1 0 4 0 2 2 0 1 0-4 0m7 5a2 2 0 1 0 4 0 2 2 0 1 0-4 0m-5 5a2 2 0 1 0 4 0 2 2 0 1 0-4 0",
@@ -228,8 +229,8 @@ const temp = (value, digits = 1) => format(value, "°C", digits);
 const names = {
   heating: "采暖中", idle: "无需求", prepare: "准备中", satisfied: "已满足", degraded: "受限",
   coordinate: "协调", observe: "观察", paused: "暂停", on: "开启", off: "关闭",
-  schedule: "日程", manual: "手动", fixed_mode: "固定模式", cold_adjustment: "寒潮修正",
-  aux_load: "辅助负载", fallback: "基础设定", ok: "舒适", overheating: "过热", underheating: "欠温",
+  schedule: "日程", manual: "手动", fixed_mode: "固定模式", cold_adjustment: "寒潮修正", daytime:"天气调温",
+  aux_load: "辅助负载", companion: "陪伴供暖", fallback: "基础设定", ok: "舒适", overheating: "过热", underheating: "欠温",
 };
 const label = key => Object.hasOwn(names, key) ? names[key] : "—";
 
@@ -253,6 +254,17 @@ const demandText = value => String(value ?? "").replaceAll("正在要热", "请�
 
 function roomSymbol(title) {
   return /卧|bedroom/i.test(title) ? "bed" : /客厅|living/i.test(title) ? "sofa" : "room";
+}
+
+function companionDetail(status, reading) {
+  if (!status || status.phase === "off") return "";
+  const phases = {idle:"待机", blocked:"暂不参与", trial:"尝试调温", confirming:"等待设定回读",
+    waiting:"等待供暖请求", active:"已请求供暖", restoring:"恢复中", restore_blocked:"恢复受阻",
+    restored:"已恢复", manual:"手动接管", cooldown:"冷却中"};
+  const phase = Object.hasOwn(phases,status.phase) ? phases[status.phase] : "待确认";
+  const demand = reading.request === true ? "请求供暖" : reading.request === false ? "暂无请求" : "请求待确认";
+  return `<p>陪伴供暖 · ${phase}${status.reason ? " · " + esc(status.reason) : ""}</p>
+    <p>正常目标 ${temp(status.normal)} · 临时目标 ${temp(status.target)} · 设定回读 ${temp(reading.target)} · ${demand}</p>`;
 }
 
 const phases = {idle:"", starting:"正在开启，等待回读", stopping:"正在关闭，等待回读",
@@ -349,6 +361,8 @@ function room(hass, id, key, controls, reading) {
         ${verdict ? '<p class="empty">近 24 小时，按控制计算目标</p>' : ""}
         <p>${detail}</p>
         <p>${esc(reading.advice)}</p>
+        ${target.attrs.daytime ? `<p>天气调温 · ${dayReason(target.attrs.daytime)}</p>` : ""}
+        ${companionDetail(target.attrs.companion, reading)}
       </details>
       <div class="tiles">
         ${tile({link:"disabled"}, setLabel, "thermometer", setTemp)}
@@ -858,10 +872,143 @@ const settingsCSS = `
   #settings,.actions button,.room-tools button,#add-zone { border-radius: 10px; border: 1px solid var(--line);
     padding: 6px 10px; font-size: 13px; background: var(--surface); font-weight: 600 }
   #settings { margin-left: auto; display: flex; align-items: center; gap: 8px; color: var(--icon) }
-  .settings { grid-template-columns: 154px minmax(0,1fr); align-items: start }
-  .settings nav { display: grid; gap: 3px; padding: 7px; position: sticky; top: 56px }
-  .settings nav button { padding: 9px 12px; border-radius: 10px; color: var(--muted); font-size: 13px }
-  .settings nav button[aria-current=true] { color: var(--ink); background: var(--soft); font-weight: 650 }
+  .settings { grid-template-columns: minmax(0,1fr); align-items: start; padding-top: 0; gap: 16px }
+  .settings > .card { border-radius: 14px; padding: 18px 20px }
+  .settings nav { display: flex; gap: clamp(8px,3.4cqw,52px); border-bottom: 1px solid var(--line);
+    padding-inline: 16px; align-items: stretch; background: var(--canvas) }
+  .settings nav button { padding: 13px 5px 11px; font-size: 15px; white-space: nowrap;
+    border-bottom: 3px solid transparent; font-weight: 500 }
+  .settings nav button:hover { color: var(--hot) }
+  .settings nav button[aria-current=true] { color: var(--hot); border-color: var(--amber); font-weight: 700 }
+  header:has(#back:not([hidden])) { background: var(--canvas); z-index: 3 }
+  #brand { font-size: 19px; font-weight: 700; letter-spacing: -.5px; padding-right: 18px;
+    border-right: 1px solid var(--outline); margin-right: 8px; line-height: 1.15 }
+  .bar:has(#brand) { height: 55px }
+  .bar .heading-logo { width: 25px; height: 25px; color: var(--hot) }
+  .segments { display: flex; border-radius: 9px; border: 1px solid var(--outline); background: var(--surface) }
+  .settings .segments button { text-align: center; border-radius: 8px; padding: 7px 15px; font-size: 14px;
+    flex: 1; white-space: nowrap; color: var(--ink); border: 1px solid transparent; margin: -1px }
+  .segments button + button { box-shadow: -1px 0 0 var(--line) }
+  .segments button:hover { background: var(--strip) }
+  .settings .segments button[aria-pressed=true] { background: var(--warm); color: var(--hot);
+    font-weight: 650; border-color: var(--edge); box-shadow: none; z-index: 1 }
+  .strategy-tabs { margin-right: auto }
+  .settings .strategy-tabs button { padding-inline: 20px }
+  .settings .companion-fields { border-top: 1px solid var(--line); padding-top: 18px; margin-top: 16px }
+  .companion-fields h2 { font-size: 20px; margin-bottom: 12px }
+  .companion-grid { display: grid; grid-template-columns: 43fr 57fr; gap: clamp(16px,3cqw,34px); align-items: stretch }
+  .companion-controls { display: grid; align-content: space-between; gap: 18px; padding: 8px 0 }
+  .settings .companion-controls :is(label,.control-title) { font-weight: 650; font-size: 16px; display: block; margin-bottom: 8px }
+  .settings .companion-controls :is(select,input,.segments button) { min-height: 42px; font-size: 15px }
+  .settings .companion-controls .segments button { padding-inline: 4px }
+  .settings .companion-controls .segments [aria-pressed=true] { border-color: var(--amber) }
+  .companion-controls .segments [aria-pressed=true]::after { content: " ✓" }
+  .settings .companion-caption,.companion-preview p { margin-top: 6px; font-size: 13px }
+  .companion-select { position: relative }
+  .companion-select svg { position: absolute; top: 50%; left: 13px; transform: translateY(-50%);
+    color: var(--muted); width: 22px; height: 22px; pointer-events: none }
+  .settings .companion-select select { padding-left: 43px }
+  .cap-stepper { display: grid; grid-template-columns: 52px 1fr 52px; align-items: stretch; border-radius: 9px;
+    border: 1px solid var(--outline); background: var(--surface) }
+  .settings .cap-stepper input { text-align: center; border: 0; font-size: 18px; font-weight: 650;
+    appearance: textfield; width: 4.5em; padding: 2px 0 2px 1.5em }
+  .cap-stepper input::-webkit-inner-spin-button,.cap-stepper input::-webkit-outer-spin-button { appearance: none }
+  .cap-stepper span { display: flex; align-items: center; justify-content: center; font-size: 17px; font-weight: 650 }
+  .cap-stepper button { text-align: center; font-size: 22px; color: var(--muted); border-right: 1px solid var(--outline) }
+  .cap-stepper button:last-child { border-right: 0; border-left: 1px solid var(--outline) }
+  .cap-stepper button:enabled:hover { color: var(--hot); background: var(--warm) }
+  .cap-stepper button:disabled { opacity: .45 }
+  .companion-preview { display: grid; align-content: center; gap: 12px; padding: 15px 20px;
+    background: color-mix(in srgb,var(--warm) 46%,var(--surface)); border-radius: 12px }
+  .settings .companion-preview h3 { display: flex; align-items: center; justify-content: space-between;
+    font-size: 17px; border: 0; padding: 0 }
+  .companion-preview h3 span { color: var(--hot); font-size: 13px; font-weight: 500; background: var(--warm);
+    border-radius: 14px; padding: 3px 10px }
+  .companion-preview svg { width: 100%; height: auto; max-width: 570px; margin-inline: auto;
+    --wall: color-mix(in srgb,var(--ink) 60%,var(--surface)); --heated: color-mix(in srgb,var(--warm) 75%,var(--edge)) }
+  .companion-preview svg text { font-size: 21px; font-weight: 650; fill: var(--ink); text-anchor: middle }
+  .companion-preview svg .plan-state { font-size: 17px; font-weight: 500; fill: var(--muted) }
+  .companion-preview svg .plan-on { fill: var(--hot); font-weight: 650 }
+  .settings .companion-preview p { text-align: center; margin-top: 0; font-size: 14px }
+  .companion-preview .plan-placeholder { padding: 34px 0 }
+  .companion-fields details { margin-top: 18px; border: 1px solid var(--outline); border-radius: 10px }
+  .companion-fields summary { padding: 11px 14px; display: flex; gap: 10px; align-items: center; font-weight: 650; font-size: 15px }
+  .companion-fields summary::-webkit-details-marker { display: none }
+  .companion-fields summary::after { content: ""; margin-left: auto; width: 8px; height: 8px; transform: translateY(-2px) rotate(45deg);
+    border: solid var(--muted); border-width: 0 1.5px 1.5px 0 }
+  .companion-fields details[open] summary::after { transform: translateY(2px) rotate(225deg) }
+  .companion-fields summary svg { color: var(--muted); width: 20px; height: 20px }
+  .settings .companion-advanced { display: grid; grid-template-columns: 1fr 1fr; padding: 0 16px 16px; gap: 14px }
+  .companion-advanced .fields { grid-template-columns: 1fr 1fr }
+  .settings .companion-advanced label { font-size: 13px; overflow-wrap: anywhere }
+  .settings .companion-advanced input[type=checkbox] { accent-color: var(--hot) }
+  .companion-triggers { display: flex; flex-wrap: wrap; gap: 2px 18px; margin-block: 6px }
+  .settings .companion-note { margin-top: 12px; color: var(--hot); font-size: 13px }
+  .settings .companion-note:empty { display: none }
+  .settings-head + p { margin: 10px 0 }
+  .settings .day-head { display: flex; gap: 12px; align-items: center; justify-content: space-between; margin-bottom: 14px }
+  .settings .day-head h2 { font-size: 20px }
+  .day-head .segments { width: min(330px,100%) }
+  .settings .day-head .segments button { padding-inline: 5px }
+  .settings .day-grid .data-source > label > select { min-height: 37px }
+  .settings .room-editor .sun-exposure input { accent-color: var(--hot) }
+  .settings .day-banner { border-radius: 9px; background: var(--warm); padding: 13px 16px; line-height: 1.6;
+    display: flex; align-items: center; gap: 10px; font-size: 14px; flex-wrap: wrap }
+  .day-banner svg { width: 23px; height: 23px; color: var(--hot) }
+  .day-banner span { flex: 1 1 280px }
+  .day-banner b,.day-rooms b { color: var(--hot); font-weight: 700 }
+  .day-banner b { font-size: 17px }
+  .day-grid { margin: 20px 0 10px; display: grid; grid-template-columns: minmax(0,41fr) minmax(0,59fr); gap: 24px }
+  .day-grid > div + div { border-left: 1px solid var(--line); padding-left: 24px }
+  .settings .day-grid h3 { padding: 0; margin-bottom: 14px; border: 0; font-size: 16px }
+  .day-grid .data-source { display: grid; gap: 13px; align-content: start }
+  .day-grid .data-source h3 { margin: 0 }
+  .day-grid .data-source > label,.day-grid .threshold { display: grid; grid-template-columns: 6.5em 1fr; align-items: center;
+    font-size: 14px; font-weight: 500; gap: 8px }
+  .day-grid .threshold { grid-template-columns: 1fr auto; margin-top: 16px; border-top: 1px solid var(--line); padding-top: 14px }
+  .day-grid .threshold input { width: 104px; text-align: center }
+  .day-grid select { min-height: 37px }
+  .day-grid details { border-top: 1px solid var(--line); padding-top: 14px }
+  .day-grid summary { font-weight: 650; font-size: 14px }
+  .day-grid .fields { grid-template-columns: 1fr 1fr; margin-top: 12px }
+  .day-grid .table-caption { margin-top: 20px; display: flex; align-items: baseline; gap: 10px; justify-content: space-between }
+  .settings table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 14px }
+  .settings th,.settings td { border-bottom: 1px solid var(--line); text-align: center; padding: 9px 4px; overflow-wrap: anywhere }
+  .settings th { color: var(--muted); font-size: 12px; font-weight: 550 }
+  .settings :is(th,td):first-child { text-align: left }
+  .settings table input { text-align: center; padding: 4px 2px }
+  .day-rooms small { display: block }
+  .day-rooms td:first-child,.day-rooms th:first-child { width: 25% }
+  .settings .day-grid .day-readings { display: flex; flex-wrap: wrap; gap: 6px 20px;
+    padding: 12px 0; border-block: 1px solid var(--line); font-size: 13px; color: var(--muted) }
+  .day-readings b { font-weight: 600; color: var(--ink) }
+  .day-rooms td { font-variant-numeric: tabular-nums }
+  .settings .day-reason strong { font-weight: 600 }
+  .slot-editor .slot-tools { margin-block: 4px }
+  .day-reason { background: var(--warm); padding: 10px 12px; margin-top: 12px; border-radius: 8px }
+  .settings .day-reason p { color: var(--ink); line-height: 1.7 }
+  .settings .matrix td { padding-block: 4px }
+  .settings .matrix td:first-child { font-size: 13px }
+  .matrix th:first-child { width: 30% }
+  .settings .matrix .selected input { background: var(--warm); border-color: var(--amber); color: var(--hot); font-weight: 650 }
+  .settings .inline-link { color: var(--hot); font-size: 13px; text-decoration: underline; text-underline-offset: 3px }
+  .slot-list { display: grid; gap: 5px }
+  .slot-line { display: grid; align-items: center; grid-template-columns: minmax(83px,1fr) minmax(84px,1.08fr) minmax(48px,.74fr) 22px; gap: 5px }
+  .settings .slot-line :is(input,select) { padding: 3px 4px; font-size: 12px; min-height: 32px }
+  .settings .slot-line input[type=time]::-webkit-calendar-picker-indicator { margin: 0; padding: 0 }
+  .slot-line button { text-align: center; font-size: 18px; color: var(--muted) }
+  .slot-head { font-size: 11px; color: var(--muted) }
+  .slot-tools { display: flex; align-items: center; justify-content: space-between; gap: 8px }
+  .slot-tools button { font-size: 12px; font-weight: 600; color: var(--hot) }
+  .settings .sun-exposure { display: flex; align-items: center; gap: 6px; font-weight: 500 }
+  .sun-exposure input { accent-color: var(--amber) }
+  .settings .sun-exposure input:disabled { opacity: .55 }
+  .slot-list .slot-error { margin: 4px 0; color: var(--overheat) }
+  .settings .slot-note { color: var(--hot); margin-top: 4px }
+  .settings .actions { padding-top: 14px; margin-top: 16px }
+  .settings .actions button { min-width: 82px; text-align: center; padding: 8px 12px; font-size: 14px }
+  .settings .actions #save { color: white; background: #c75003; border-color: #c75003 }
+  .settings .actions #save:disabled { opacity: .55 }
   .settings-head { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; margin-bottom: 3px }
   .settings-head h2 { margin-right: auto }
   .settings-head button { font-size: 12px; color: var(--muted); padding: 3px 4px }
@@ -872,7 +1019,8 @@ const settingsCSS = `
   #reset-defaults { border-left: 1px solid var(--line); padding-left: 12px }
   .diagnostic-badge { display: inline-block; padding: 2px 7px; border-radius: 10px; margin-left: 6px;
     font-size: 11px; vertical-align: middle; color: var(--muted); background: var(--soft); font-weight: 500 }
-  .settings.no-hints .hint { display: none }
+  .settings.no-hints :is(.hint,.day-help) { display: none }
+  .settings .day-help { margin-top: 8px }
   .settings .hint { font-size: 11px; font-weight: 400; line-height: 1.35 }
   .settings .range,.settings label { display: grid; align-content: start; gap: 3px; color: var(--ink); font-size: 12px; font-weight: 600 }
   .range .row { gap: 7px }
@@ -955,16 +1103,48 @@ const settingsCSS = `
     .settings .curve-fields { gap: 6px 12px }
   }
   @container pilot (max-width:1120px) {
-    .settings { grid-template-columns: 1fr }
-    .settings nav { position: static; grid-template-columns: repeat(6,minmax(0,1fr)); padding: 4px }
-    .settings nav button { padding: 7px 2px; text-align: center }
+    .settings { gap: 9px }
+    .settings > .card { padding: 12px }
+    .settings nav button { padding-block: 9px }
+    .settings .actions { margin-top: 9px; padding-top: 8px }
+    .settings .actions button { padding-block: 6px }
+    .room-editor { padding: 10px; gap: 8px }
+  }
+  @container pilot (max-width:840px) {
+    .companion-grid,.settings .companion-advanced { grid-template-columns: 1fr; gap: 14px }
+    .companion-preview { padding: 12px; gap: 9px }
+    .companion-controls { gap: 13px; padding: 0 }
+    .settings .companion-controls :is(label,.control-title) { font-size: 14px; margin-bottom: 6px }
+    .companion-fields h2 { font-size: 17px }
+    .settings .companion-fields { padding-top: 12px; margin-top: 10px }
+    .settings .companion-advanced .toggle > span { min-height: 36px }
+    .settings .companion-preview p { font-size: 13px }
+    .day-grid { grid-template-columns: 1fr; gap: 18px }
+    .day-grid > div + div { padding-left: 0; border-left: 0; border-top: 1px solid var(--line); padding-top: 16px }
+    .settings .day-banner { gap: 5px; padding: 10px }
+    .settings .day-banner small { width: 100%; margin-left: 28px }
+    .settings .day-banner span { flex-basis: 190px }
+    .settings .segments button { font-size: 13px; padding-inline: 10px }
   }
   @container pilot (max-width:680px) {
     .presets { grid-template-columns: 1fr; gap: 5px }
     .presets button { display: flex; flex-wrap: wrap; justify-content: space-between;
       align-items: center; min-height: 38px; padding: 6px 8px }
-    .settings nav { grid-template-columns: repeat(3,minmax(0,1fr)) }
-    .settings nav button { font-size: 12px; min-height: 34px }
+    .settings nav { overflow-x: auto; padding: 0 3px; gap: 13px; justify-content: space-between; scrollbar-width: thin }
+    .settings nav button { font-size: 13px; min-height: 38px; flex: none; padding-inline: 0 }
+    .strategy-tabs { width: 100% }
+    .settings-head:has(.strategy-tabs) { justify-content: flex-end }
+    .settings .segments button { padding: 7px 4px }
+    .settings .day-head { gap: 6px; flex-wrap: wrap }
+    .settings .day-head h2 { font-size: 16px }
+    .day-head .segments { width: min(238px,100%) }
+    .settings .day-head button { padding-inline: 4px }
+    .settings .day-grid h3 { font-size: 15px }
+    .settings .room-editor { padding: 10px; gap: 10px }
+    .settings .day-grid .data-source > label { grid-template-columns: 5.5em 1fr; font-size: 13px }
+    .settings .matrix input { font-size: 13px }
+    .settings .day-grid .table-caption { gap: 7px }
+    .settings table { font-size: 13px }
     .settings fieldset.fields { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px }
     .settings .range,.settings label { font-size: 13px }
     .settings .hint { font-size: 12px }
@@ -982,14 +1162,22 @@ const settingsCSS = `
     .settings .actions button,#add-zone { min-height: 36px }
   }
   @container pilot (max-width:580px) {
+    .companion-preview svg text { font-size: 24px }
+    .companion-preview svg .plan-state { font-size: 22px }
     .bar { gap: 9px }
     #settings { font-size: 12px; padding: 8px 10px; gap: 6px }
     .actions { flex-wrap: wrap; justify-content: end }
     .actions small { flex: 0 0 100% }
   }
   @container pilot (max-width:350px) {
+    .settings .strategy-tabs button { font-size: 12px; padding-inline: 1px }
+    .settings .companion-controls .segments button { font-size: 12px }
+    .companion-preview { padding-inline: 6px }
     .bar { gap: 4px }
     .bar h1 { flex: none }
+    #brand { font-size: 16px; padding-right: 7px; margin-right: 5px }
+    #back { white-space: nowrap; font-size: 12px }
+    .settings nav { gap: 6px; font-size: 12px }
     #settings svg { display: none }
     .settings nav button { font-size: 12px }
   }
@@ -998,7 +1186,9 @@ const settingsCSS = `
 const energyChangeNote = "更换室外温度实体、燃气表或修改度日基准温度后，本月暂停计算每度日用气量，下月重新统计。";
 const sections = {
   bindings: ["实体绑定", "选择热源与测温实体。供回水探头只用于监测，未安装的传感器可留空。"],
-  weather: ["天气补偿", ""],
+  weather: ["锅炉供水", ""],
+  companion: ["陪伴供暖", ""],
+  daytime: ["天气调温", ""],
   zones: ["房间与日程", "模板仅填入本房间日程，保存后在自动模式生效。所有模板每天重复，包括周末。"],
   probes: ["探头参数", "探头阈值只影响监测与诊断。温差 ΔT 表示供水温度减去回水温度。"],
   diagnostics: ["诊断与恢复", "设置燃烧统计和控制恢复的时间间隔。"],
@@ -1013,6 +1203,9 @@ const checks = {
 // Defaults mirror the integration selectors. Never reset bindings, verification or modes.
 const defaults = {
   bindings: {outdoor_stale_minutes:90},
+  companion: {cap:22,window_minutes:60,burn_minutes:8,max_minutes:60,cooldown_minutes:30,sun_guard:true},
+  daytime: {preset:"balanced",matrix:null,protection:20,weak_lux:1500,weak_minutes:45,
+    strong_lux:8000,strong_minutes:30,early_restore:true,restore_time:"15:00"},
   weather: {outdoor_design:0, supply_design:45, outdoor_stop:15, supply_eco:40,
     supply_min:35, supply_max:55, night_offset:0, weather_feedback_enabled:false, weather_feedback_max_trim:3},
   room: {target_step:.5, tolerance:.2, min_temp:16, max_temp:26, override_policy:"next_schedule",
@@ -1056,7 +1249,7 @@ const hints = {
   override_minutes:"仅固定时长策略使用。",
   cold_adjustment:"寒潮时允许提高目标。",
   aux_load:"可辅助分担负荷，可能增加用气。不能替代最小流量核验。",
-  slots:"06:00=22 表示早上六点调到 22°C。用换行或 / 分隔，留空恢复默认日程。",
+  slots:"06:00=22 表示六点固定 22°C。09:00=19@weather 表示九点起按天气调温，最低 19°C。用换行或 / 分隔，留空恢复默认日程。",
   probe_stale_seconds:"超过此时间未更新，将忽略该探头读数。",
   probe_frozen_seconds:"读数持续不变超过此时间，燃烧时判为卡死。",
   delta_t_window_seconds:"统计最近这段时间的温差，稳定判断至少需要 10 分钟。",
@@ -1118,7 +1311,9 @@ function bindingOptions(hass, data, key, domain = "sensor", temperature = false)
         id.startsWith(domain + ".cp_")) continue;
     const attrs = state.attributes || {};
     if (temperature && attrs.device_class !== "temperature") continue;
-    if (domain === "weather" && !(attrs.supported_features & 1)) continue;
+    const hourly = key === "weather_entity" || key === "backup_entity";
+    if (domain === "weather" && !(attrs.supported_features & (hourly ? 2 : 1))) continue;
+    if (key === "lux_entity" && !/^(lx|lux)$/i.test(attrs.unit_of_measurement || "")) continue;
     if (otherBurner[key] || key === "gas_meter_entity") {
       const name = (id + " " + (attrs.friendly_name || "")).toLowerCase().replace(/[_-]+/g, " ");
       if (otherBurner[key] && (id === data[otherBurner[key]] || !burnerCandidate(key, name, attrs))) continue;
@@ -1129,6 +1324,349 @@ function bindingOptions(hass, data, key, domain = "sensor", temperature = false)
   const selected = data[key];
   if (selected && !Object.hasOwn(options, selected)) options[selected] = `${selected}（请核对实体）`;
   return options;
+}
+
+const strategyPages = ["zones", "daytime", "companion", "weather"];
+const dayModes = {off:"关闭", preview:"仅预览", auto:"自动调节"};
+const dayPreferences = {eco:"节能", balanced:"均衡", comfort:"舒适", custom:"自定义"};
+const sky = ["晴天","多云","阴雨"];
+const bands = ["T ≥ 16","13 ≤ T < 16","10 ≤ T < 13","5 ≤ T < 10","T < 5"];
+const degree = n => format(n, "°C");
+const hasWeather = zone => /@weather\b/.test(zone.slots);
+
+function presetMatrix(pref) {
+  const delta = {eco:-.5, balanced:0, comfort:.5}[pref];
+  return [[19,19,20],[19,20,20.5],[20,21,21.5],[21,21.5,22],[22,22,22]]
+    .map(row => row.map(t => Math.max(19, Math.min(22, t + delta))));
+}
+
+function segments(title, values, selected, attribute, style = "") {
+  return `<div class="segments ${style}" role="group" aria-label="${title}">
+    ${Object.entries(values).map(([key, text]) =>
+      `<button type="button" data-${attribute}="${key}" aria-pressed="${key === selected}">${text}</button>`
+    ).join("")}</div>`;
+}
+
+function matrixFields(matrix, today) {
+  const rowIndex = today?.mean == null ? -1 : [16,13,10,5].filter(t => today.mean < t).length;
+  return `<div class="table-caption"><h3>预报均温 × 天气</h3><small>目标温度 °C</small></div>
+    <table class="matrix"><thead><tr><th>均温 T</th>${sky.map(v => `<th>${v}</th>`).join("")}</tr></thead>
+    <tbody>${matrix.map((row,i) => `<tr><td>${esc(bands[i])}</td>${row.map((n,j) =>
+      `<td class="${i === rowIndex && sky[j] === today.condition ? "selected" : ""}">
+        <input type="number" aria-label="${esc(bands[i])} ${sky[j]}" data-cell="${i},${j}"
+          min="5" max="35" step="0.5" value="${esc(n)}" required></td>`).join("")}</tr>`).join("")}
+    </tbody></table><small>从晴天到阴雨、从暖到冷，目标温度应保持或升高。</small>`;
+}
+
+function dayResult(hass, zone) {
+  if (!zone.zone_id) return null;
+  const standard = `sensor.cp_${zone.zone_id}_effective_setpoint`;
+  const id = hass.states[standard] ? standard : Object.keys(hass.states).find(id =>
+    id.endsWith("_effective_setpoint") && hass.states[id].attributes?.zone_id === zone.zone_id);
+  return id ? entity(hass.states, id, true).attrs.daytime : null;
+}
+
+function dayReason(r) {
+  const value = r.target != null ? `${r.mode === "preview" ? "预览" : "建议"} ${degree(r.target)} · ` : "";
+  return value + esc(r.reason);
+}
+
+function forecastLabel(fc) {
+  const times = [fc.slot,fc.end].filter(Boolean).map(esc).join("–");
+  const source = fc.backup == null ? "" : fc.backup ? "备用预报" : "主预报";
+  const mean = degree(Math.round(fc.mean * 10)/10);
+  return [times,source,esc(fc.condition),"均温 " + mean].filter(Boolean).join(" · ");
+}
+
+function dayReport(hass, settings, saved, readings) {
+  const d = settings.daytime;
+  const changed = JSON.stringify(d) !== JSON.stringify(saved.daytime) ||
+    JSON.stringify(settings.zones) !== JSON.stringify(saved.zones) ||
+    settings.outdoor_temperature_entity !== saved.outdoor_temperature_entity;
+  const rows = settings.zones.filter(hasWeather).map(zone => ({
+    zone, result: changed || d.mode === "off" ? null : dayResult(hass,zone),
+  }));
+  const current = rows.find(row => row.result?.mean != null);
+  const next = rows.find(row => row.result?.next);
+  const tomorrow = rows.find(row => row.result?.tomorrow);
+  const first = current || next || tomorrow;
+  const fc = current?.result ?? next?.result.next ?? tomorrow?.result.tomorrow;
+  const outdoor = entity(hass.states, settings.outdoor_temperature_entity);
+  const light = entity(hass.states,d.lux_entity);
+  const signals = `<span>室外实测 <b>${esc(format(outdoor.state,outdoor.attrs.unit_of_measurement || ""))}</b></span>
+    <span>阳台照度 <b>${format(light.state," lx")}</b></span>`;
+  const reason = rows.find(row => row.result?.reason)?.result.reason;
+  const head = !rows.length ? "请先在「房间与日程」中选择天气调温时段" :
+    d.mode === "off" ? "天气调温已关闭，天气时段沿用日程最低温度" :
+    changed ? "草稿尚未生效，保存后按各房间时段计算" :
+    fc ? `${esc(first.zone.name)} · ${current ? "当前时段" : next ? "下一时段" : "明日预估"} ${forecastLabel(fc)}
+      → 基础目标 <b>${degree(fc.base)}</b>` :
+    esc(reason || "等待天气调温数据");
+  const banner = `${svg(fc?.condition === "晴天" ? "sun" : "thermometer")}<span>${head}</span><small>${d.mode === "preview" ? "仅预览 · " : ""}供水沿用原曲线</small>`;
+  const tomorrowBySlot = new Map();
+  for (const {zone,result} of rows) {
+    if (!result) continue;
+    const forecast = result.tomorrow ? forecastLabel(result.tomorrow) : "逐小时预报不足";
+    const names = tomorrowBySlot.get(forecast) || [];
+    names.push(esc(zone.name));
+    tomorrowBySlot.set(forecast,names);
+  }
+  const outlook = [...tomorrowBySlot].map(([label,names]) =>
+    `<p>明日 · ${names.join("、")} · ${label}</p>`).join("");
+  const reports = rows.map(({zone,result:r}) => {
+    const estimate = r?.next;
+    return `<tr><td>${esc(zone.name || "新房间")}<small>${zone.sun_exposed ? "阳光直晒" : "无直晒修正"}</small></td>
+      <td>${degree(r?.schedule)}</td>
+      <td><b>${degree(r?.target ?? estimate?.base)}</b>${r?.target == null && estimate ? `<small>${esc(estimate.slot)} 预估</small>` : ""}</td>
+      <td>${degree(r?.effective)}</td>
+      <td>${degree(r?.tomorrow?.base)}${r?.tomorrow ? `<small>${esc(r.tomorrow.slot)}</small>` : ""}</td></tr>`;
+  }).join("");
+  const reasons = rows.map(({zone,result:r}) => {
+    if (!r?.reason) return "";
+    const live = readings?.[zone.zone_id];
+    const actual = live && live.current != null ? ` · 室温 ${degree(live.current)}` : "";
+    const setpoint = live && live.target != null ? ` · 温控器设定 ${degree(live.target)}` : "";
+    return `<p><strong>${esc(zone.name)}</strong>${actual}${setpoint} · ${esc(r.reason)}</p>`;
+  }).join("");
+  const table = `<div class="table-caption"><h3>分房目标</h3>
+    <button type="button" class="inline-link" data-open-zones>编辑日程与直晒</button></div>
+    ${rows.length ? `<table><thead><tr><th>房间</th><th>日程</th><th>建议</th><th>计划</th><th>明日</th></tr></thead>
+    <tbody>${reports}</tbody></table>` : "<p>天气调温时段由各房间的日程决定。</p>"}
+    ${reasons ? `<div class="day-reason">${reasons}</div>` : ""}`;
+  return {banner, table, signals:signals + outlook, fc};
+}
+
+function daytimeFields(hass, settings, saved, readings) {
+  const d = settings.daytime;
+  const report = dayReport(hass, settings, saved, readings);
+  const bind = (key,title,domain) => {
+    const options = bindingOptions(hass, d, key, domain);
+    return `<label>${title}<select name="${key}">
+      ${Object.entries(options).map(([id,text]) => `<option value="${esc(id)}" ${id === (d[key] || "") ? "selected" : ""}>${esc(text)}</option>`).join("")}
+      </select></label>`;
+  };
+  const numeric = (key,title,min,max,step) =>
+    `<label class="${key === "protection" ? "threshold" : ""}">${title}<input type="number" name="${key}" min="${min}"
+      ${max ? `max="${max}"` : ""} step="${step}" value="${esc(d[key])}" required></label>`;
+  return `<div class="day-head"><h2>天气调温</h2>${segments("天气调温模式",dayModes,d.mode,"day-mode")}</div>
+    <div class="day-banner" role="status">${report.banner}</div>
+    <div class="day-grid">
+      <div class="data-source"><h3>数据来源</h3>
+        ${bind("weather_entity","天气预报","weather")}
+        ${bind("backup_entity","备用预报","weather")}
+        ${bind("lux_entity","阳台光照","sensor")}
+        <div class="day-readings">${report.signals}</div>
+        <p>预报按各房间时段取均温。室外温度沿用实体绑定，日照只修正已标注直晒的房间。</p>
+        <p class="day-help">仅预览时，温控器继续执行原日程。自动调节时，优先采用房间手动设定。天气数据不足时沿用日程温度。</p>
+        <details><summary>高级设置</summary><div class="fields">
+          ${numeric("weak_lux","弱光阈值（lx）",1,null,"any")}
+          ${numeric("weak_minutes","弱光持续（分钟）",15,120,1)}
+          ${numeric("strong_lux","强光阈值（lx）",1,null,"any")}
+          ${numeric("strong_minutes","强光持续（分钟）",15,120,1)}
+          <label class="toggle"><span><input type="checkbox" name="early_restore" ${d.early_restore ? "checked" : ""}>冷天提前恢复</span></label>
+          <label>恢复时间<input type="time" name="restore_time" value="${esc(d.restore_time)}" ${d.early_restore ? "" : "disabled"} required></label>
+          <small>提前使用下一时段较高的目标。恢复时间须落在天气调温时段内。</small>
+        </div></details>
+      </div>
+      <div><h3>温度偏好</h3>${segments("温度偏好",dayPreferences,d.preset,"pref")}
+        ${d.preset === "custom" ? matrixFields(d.matrix,report.fc) : ""}
+        <p class="day-help">以均衡为基准，节能降低 0.5°C，舒适提高 0.5°C。预设范围为 19–22°C。自定义可以逐格调整。</p>
+        <div class="day-rooms">${report.table}</div>
+        ${numeric("protection","室温保护线（°C）",5,35,.5)}
+      </div>
+    </div>`;
+}
+
+const companionModes = {off:"关闭",smart:"智能陪伴",sync:"同步陪伴"};
+const companionHints = {
+  off:"按原有采暖策略运行",
+  smart:"选定房间单独请求供暖且锅炉负荷低时启动",
+  sync:"选定房间单独请求供暖时直接尝试陪伴",
+};
+
+function companionRooms(settings) {
+  // New zones get their stable identity on save. Never guess it from a name.
+  return settings.zones.filter(z => z.zone_id).map(z => {
+    const name = z.name || z.entity_id;
+    const short = name.replace(/(地暖|采暖)$/, "").trim() || name;
+    const duplicate = settings.zones.some(other => other !== z && other.name === name);
+    return {...z, short, title:duplicate ? `${name} · ${z.entity_id}` : name};
+  });
+}
+
+// The drawing illustrates the draft. Never infer device feedback from it.
+function companionExample(c, rooms) {
+  const target = rooms.find(z => z.zone_id === c.zone_id);
+  const other = rooms.filter(z => z !== target);
+  const trigger = other.findLast(z => c.trigger_ids.includes(z.zone_id));
+  const idle = other.find(z => z !== trigger);
+  const active = c.mode !== "off";
+  const heading = `<h3>运行示例${active && trigger && target ?
+    `<span>${c.mode === "smart" ? "低负荷" : "单间请求"}</span>` : ""}</h3>`;
+  const missing = rooms.length < 2 ? "请先在「房间与日程」中保存至少两个房间" :
+    !target ? "选择陪伴房间后查看联动示例" :
+    !trigger ? "请在高级设置中选择触发房间" : "";
+  if (missing) return heading + `<p class="plan-placeholder">${missing}</p>`;
+  const title = (zone,x,y,state,on) => {
+    const letters = Array.from(zone.short);
+    return `<g transform="translate(${x} ${y})"><title>${esc(zone.title)}</title>
+      <text>${esc(letters.length > 4 ? letters.slice(0,3).join("") + "…" : zone.short)}</text>
+      <text class="plan-state${on ? " plan-on" : ""}" y="26">${state}</text></g>`;
+  };
+  const bed = `<g fill="var(--surface)" stroke="var(--wall)" stroke-linejoin="round">
+    <rect x="25" y="28" width="74" height="87" rx="5"/>
+    <rect x="30" y="32" width="30" height="23" rx="5"/><rect x="64" y="32" width="30" height="23" rx="5"/>
+    <rect x="25" y="46" width="74" height="58" rx="5"/></g>`;
+  const sofa = `<g fill="var(--surface)" stroke="var(--wall)" stroke-linejoin="round">
+    <rect x="314" y="35" width="207" height="52" rx="5"/><rect x="470" y="35" width="51" height="157" rx="5"/>
+    <path fill="none" d="M314 47h189q6 0 6 6v126h-39M470 87V47M418 87V47M366 87V47M470 88h39m-39 46h39"/>
+    <rect x="303" y="35" width="12" height="52" rx="5"/><rect x="470" y="180" width="51" height="12" rx="5"/>
+    <rect x="374" y="106" width="62" height="43" rx="6"/>
+    <circle cx="501" cy="231" r="13"/><path fill="none" d="M501 231q-7-15 0-27q7 12 0 27q14-19 23-13q-7 11-23 13q16-7 24 6q-13 1-24-6q10 10 5 21q-10-5-5-21q-10 16-21 9q1-8 21-9q-16-1-21-16q12-2 21 16"/></g>`;
+  const origin = idle ? 144 : 73;
+  const pipe = `fill="none" stroke="var(--amber)" opacity=".58" stroke-width="1.3"`;
+  const caption = active ? `${trigger.short}停止请求后，${target.short}恢复原设定` :
+    `${trigger.short}单独请求供暖，${target.short}保持原设定`;
+  return heading + `<svg viewBox="0 0 560 284" role="img" aria-label="${esc(trigger.title)}请求供暖，${esc(target.title)}${active ? "陪伴供暖" : "待机"}">
+    <rect x="1" y="1" width="558" height="282" fill="var(--outline)" stroke="var(--wall)"/>
+    <g stroke="var(--wall)">
+      <rect x="8" y="8" width="222" height="${idle ? 130 : 268}" fill="${idle ? "var(--strip)" : "var(--heated)"}"/>
+      ${idle ? '<rect x="8" y="146" width="222" height="130" fill="var(--heated)"/>' : ""}
+      <rect x="238" y="8" width="314" height="268" fill="${active ? "var(--heated)" : "var(--strip)"}"/>
+      <path fill="var(--surface)" d="M51 1h122v7H51zM51 276h122v7H51zM299 1h140v7H299zM552 48h7v92h-7z"/>
+    </g>
+    ${idle ? bed + title(idle,159,65,"待机",false) : ""}
+    <g transform="translate(0 ${origin})">
+      <path ${pipe} d="M120 39h83a10 10 0 0 0 0-20H33q-16 0-16 15v65q0 17 16 17h161a9 9 0 0 0 0-18h-89"/>
+      ${bed}${title(trigger,159,62,"请求供暖",true)}
+    </g>
+    ${active ? `<path ${pipe} d="M247 206V38q0-16 16-16h255q20 0 20 18v209q0 14-15 14H272a10 10 0 0 1 0-20h184a10 10 0 0 0 0-20H294M345 50h-66a10 10 0 0 0 0 20h45m128 24H275a11 11 0 0 0 0 22h167"/>
+      <path d="M217 ${origin+69}h29m-7-7 7 7-7 7" stroke="var(--amber)" fill="none" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>` : ""}
+    ${sofa}${title(target,327,168,active ? "陪伴供暖" : "待机",active)}
+  </svg><p>${esc(caption)}</p>`;
+}
+
+function companionLight(hass, settings) {
+  const source = settings.daytime?.lux_entity;
+  if (!source) return "请先在「天气调温」中选择阳台光照";
+  const sensor = hass.states[source];
+  const value = num(sensor?.state);
+  const age = Date.now() - Date.parse(sensor?.last_reported || sensor?.last_updated);
+  const usable = value !== null && value >= 0 && /^(lx|lux)$/i.test(sensor?.attributes?.unit_of_measurement) &&
+    !(age >= 1800000 || age < 0);
+  return (sensor?.attributes?.friendly_name || source) + " · " + (usable ? format(value," lx") : "读数不可用");
+}
+
+function companionIssue(settings, saved) {
+  const c = settings.companion;
+  if (!c || c.mode === "off") return "";
+  const room = settings.zones.find(z => z.zone_id && z.zone_id === c.zone_id);
+  if (!room) return "请在「陪伴供暖」中选择已保存的房间";
+  if (!c.trigger_ids.length) return "请在「陪伴供暖 → 高级设置」中选择触发房间";
+  for (const id of [c.zone_id,...c.trigger_ids]) {
+    const z = settings.zones.find(z => z.zone_id === id);
+    if (!z || z.entity_id !== saved.zones.find(old => old.zone_id === id)?.entity_id) {
+      return "关联房间已移除或换绑，请在「陪伴供暖」中改选或关闭";
+    }
+  }
+  if (c.cap == null || c.cap < room.min_temp || c.cap > room.max_temp)
+    return `请将陪伴温度上限设在 ${degree(room.min_temp)} 至 ${degree(room.max_temp)} 之间`;
+  if (c.mode === "smart" && (!settings.burner_state_entity || !settings.burner_confirmed || !settings.dhw_burner_state_entity))
+    return "智能陪伴需要在「实体绑定」中确认采暖燃烧来源，并绑定生活热水燃烧来源";
+  if (c.sun_guard && !settings.daytime?.lux_entity)
+    return "日照保护需要在「天气调温」中选择阳台光照";
+  return "";
+}
+
+function companionFields(hass, settings, saved) {
+  const c = settings.companion;
+  const rooms = companionRooms(settings);
+  const target = rooms.find(z => z.zone_id === c.zone_id);
+  const options = rooms.map(z =>
+    `<option value="${esc(z.zone_id)}" ${z === target ? "selected" : ""}>${esc(z.title)}</option>`);
+  const triggers = rooms.filter(z => z !== target);
+  for (const id of c.trigger_ids) {
+    if (!rooms.some(z => z.zone_id === id)) triggers.push({zone_id:id,title:"已移除 · " + id});
+  }
+  const minutes = (k,title,min,max) => `<label>${title}（分钟）<input type="number" name="${k}" value="${esc(c[k])}"
+    min="${min}" max="${max}" step="1" required></label>`;
+  return `<h2>陪伴供暖</h2>
+    <div class="companion-grid">
+      <div class="companion-controls">
+        <div><span class="control-title">陪伴模式</span>
+          ${segments("陪伴模式",companionModes,c.mode,"companion-mode")}
+          <p class="companion-caption">${companionHints[c.mode]}</p></div>
+        <div><label for="companion-room">陪伴房间</label>
+          <div class="companion-select">${svg(roomSymbol(target?.name || ""))}
+            <select id="companion-room" name="zone_id"><option value="">${!target && c.zone_id ? "原房间已移除，请重选" : "请选择房间"}</option>${options.join("")}</select>
+          </div></div>
+        <div><label for="companion-cap">陪伴温度上限</label>
+          <div class="cap-stepper">
+            <button type="button" data-adjust="-1" aria-label="降低陪伴温度上限">−</button>
+            <span><input type="number" id="companion-cap" name="cap" value="${c.cap == null ? "" : format(c.cap,"",c.cap % .5 ? undefined : 1)}" min="5" max="35" step="0.5" required>°C</span>
+            <button type="button" data-adjust="1" aria-label="提高陪伴温度上限">＋</button>
+          </div><p class="companion-caption">${esc(target?.short || "陪伴房间")}达到上限后，退出陪伴</p>
+          <p class="day-help">每次最多试调两档，合计不超过 1°C。上限不改变正常日程。</p></div>
+      </div>
+      <div class="companion-preview" aria-live="polite">${companionExample(c,rooms)}</div>
+    </div>
+    <p class="companion-note" role="status">${esc(companionIssue(settings,saved))}</p>
+    <details><summary><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M2 5h4m5 0h11M2 12h12m5 0h3M2 19h5m5 0h10"/><circle cx="8.5" cy="5" r="2.5"/><circle cx="16.5" cy="12" r="2.5"/><circle cx="9.5" cy="19" r="2.5"/></svg>高级设置</summary>
+      <div class="companion-advanced">
+        <div><strong>触发房间</strong>
+          <div class="companion-triggers">${target ? triggers.map(z =>
+            `<label class="toggle"><span><input type="checkbox" name="trigger_ids" value="${esc(z.zone_id)}"
+              ${c.trigger_ids.includes(z.zone_id) ? "checked" : ""}>${esc(z.title)}</span></label>`).join("") : "<small>先选择陪伴房间</small>"}</div>
+          <label class="toggle"><span><input name="sun_guard" type="checkbox" ${c.sun_guard ? "checked" : ""}>日照保护</span></label>
+          <small class="companion-light">${esc(companionLight(hass,settings))}</small>
+          <p class="day-help">沿用「天气调温」的强光条件。强光下升温或趋势不明时暂停陪伴。手动调温和关机始终优先。</p>
+        </div>
+        <div class="fields">
+          ${c.mode === "smart" ? minutes("window_minutes","判断窗口",15,180) + minutes("burn_minutes","单次燃烧阈值",1,15) +
+            "<small>窗口内连续两次采暖燃烧均短于阈值才尝试陪伴，排除生活热水切换。</small>" : ""}
+          ${minutes("max_minutes","最长陪伴",5,180)}
+          ${minutes("cooldown_minutes","退出后冷却",5,180)}
+          <small>冷却只暂停新的陪伴，正常供暖不受影响。额外供暖可能增加用气。</small>
+        </div>
+      </div>
+    </details>`;
+}
+
+// Keep the integration's text format as the sole schedule draft. An invalid
+// text edit must remain visible and editable instead of silently losing rows.
+function scheduleRows(text) {
+  const rows = [];
+  for (const item of text.split(/[\n/;]+/).map(v => v.trim()).filter(Boolean)) {
+    const match = /^(\d{1,2}):(\d{2})\s*[=＝]\s*(-?\d+(?:[.,]\d+)?)(@weather)?$/.exec(item);
+    if (!match || +match[1] > 23 || +match[2] > 59) return null;
+    rows.push({time:match[1].padStart(2,"0") + ":" + match[2], temp:match[3].replace(",","."), weather:!!match[4]});
+  }
+  return rows;
+}
+
+function slotLine({time,temp,weather}) {
+  return `<div class="slot-line" data-slot>
+    <input data-slot-time type="time" aria-label="开始时间" value="${esc(time)}" required>
+    <select data-slot-kind aria-label="${time} 调温方式"><option value="fixed">固定温度</option>
+      <option value="weather" ${weather ? "selected" : ""}>天气调温</option></select>
+    <input data-slot-temp type="number" aria-label="${time} ${weather ? "最低温度" : "固定温度"}"
+      ${weather ? 'min="5" max="35" step="0.5"' : 'step="any"'} value="${esc(temp)}" required>
+    <button type="button" data-del-slot aria-label="删除 ${time} 时段">×</button></div>`;
+}
+
+function slotFields(data) {
+  const rows = scheduleRows(data.slots);
+  const raw = !rows?.length;
+  return `<div class="slot-editor"><div class="slot-tools">
+    <b>每日时间与温度</b><button type="button" data-format>${raw ? "时间表" : "文本编辑"}</button></div>
+    <div class="slot-list" ${raw ? "hidden" : ""}>
+      <div class="slot-line slot-head"><span>开始</span><span>调温方式</span><span>温度 °C</span></div>
+      ${rows?.map(slotLine).join("") || ""}
+      <div class="slot-tools"><button type="button" data-add-slot>＋ 添加时段</button><small>天气时段填写最低温度</small></div>
+    </div>
+    <div class="slot-text" ${raw ? "" : "hidden"}><label>每日时间与温度<textarea name="slots" rows="2" placeholder="06:00=22 / 22:00=19">${esc(data.slots)}</textarea>${hint("slots")}</label></div>
+    <p class="slot-note" role="status"></p>
+  </div>`;
 }
 
 function formFields(hass, data, section) {
@@ -1199,6 +1737,8 @@ function formFields(hass, data, section) {
       `<div class="room-editor" data-zone="${i}">
         <div class="row">${icon(roomSymbol(zone.name))}<strong>${esc(zone.name || "新房间")}</strong></div>
         ${formFields(hass, zone, "room")}
+        ${data.companion && data.companion.mode !== "off" && zone.aux_load ?
+          "<small>陪伴供暖已接管辅助调温。关闭陪伴后恢复原规则。</small>" : ""}
       </div>`).join("");
     case "room": return [
       choice("mode", "运行模式", {auto:"自动（日程）",comfort:"舒适",eco:"节能",away:"外出",manual:"手动"}),
@@ -1206,7 +1746,8 @@ function formFields(hass, data, section) {
         ${schedulePresets.map(([name, slots], i) =>
           `<button type="button" data-schedule="${i}" aria-pressed="${data.slots === slots}" title="${slots}">${name}</button>`).join("")}
       </div>`,
-      `<label>每日时间与温度<textarea name="slots" rows="2" placeholder="06:00=22 / 22:00=19">${esc(data.slots)}</textarea>${hint("slots")}</label>`,
+      slotFields(data),
+      Object.hasOwn(data,"sun_exposed") ? `<label class="sun-exposure"><input type="checkbox" name="sun_exposed" ${data.sun_exposed ? "checked" : ""} ${hasWeather(data) ? "" : "disabled"}>阳光直晒</label>` : "",
       `<details ${data.entity_id && data.name ? "" : "open"}><summary>温控器与高级设置</summary><div class="fields">`,
       binding("entity_id", "温控器", "climate"),
       `<label class="wide">房间名称<input type="text" name="name" value="${esc(data.name)}" required>${hint("name")}</label>`,
@@ -1380,7 +1921,8 @@ class ClimatePilotPanel extends HTMLElement {
     this.syncHeating();
     this.backButton.hidden = false;
     this.scrollTop = 0;
-    this.shadowRoot.querySelector("h1").textContent = "参数与实体";
+    this.shadowRoot.querySelector("h1").innerHTML = '<span id="brand">ClimatePilot</span>设置';
+    this.shadowRoot.querySelector(".bar > svg").outerHTML = svg("flame").replace("<svg ", '<svg class="heading-logo" ');
     this.editor.innerHTML = '<div class="card">正在读取配置…</div>';
     const session = this.session = {};
     try {
@@ -1414,6 +1956,7 @@ class ClimatePilotPanel extends HTMLElement {
     this.syncHeating();
     this.settingsButton.hidden = !this.ha?.user?.is_admin;
     this.shadowRoot.querySelector("h1").textContent = "采暖总览";
+    this.shadowRoot.querySelector(".bar > svg").outerHTML = svg("radiator");
     this.draw();
     this.scrollTop = this.overviewScroll || 0;
   }
@@ -1424,18 +1967,27 @@ class ClimatePilotPanel extends HTMLElement {
 
   renderEditor() {
     const [title, description] = sections[this.section];
-    this.editor.innerHTML = `<nav class="card" aria-label="设置分组">
-      ${Object.entries(sections).map(([key, [text]]) =>
-        `<button data-section="${key}" aria-current="${key === this.section}">${text}</button>`).join("")}
+    const strategy = strategyPages.includes(this.section);
+    const pages = Object.fromEntries(strategyPages.filter(k => !["daytime","companion"].includes(k) || this.draft[k])
+      .map(k => [k, sections[k][0]]));
+    const style = {zones:"zone-list",weather:"fields weather-fields",daytime:"day-fields",companion:"companion-fields"};
+    const nav = ["bindings","strategy","probes","diagnostics","energy"];
+    this.editor.innerHTML = `<nav aria-label="设置分组">
+      ${nav.map(key => key === "strategy" ?
+        `<button data-strategy aria-current="${strategy}">采暖策略</button>` :
+        `<button data-section="${key}" aria-current="${key === this.section}">${sections[key][0]}</button>`).join("")}
       </nav>
       <section class="card">
         <div class="settings-head">
-          <h2>${title}${this.section === "probes" ? diagnosticBadge : ""}</h2>
+          ${strategy ? segments("采暖策略",pages,this.section,"section","strategy-tabs") :
+            `<h2>${title}${this.section === "probes" ? diagnosticBadge : ""}</h2>`}
           <button type="button" role="switch" id="show-hints" aria-checked="${!this.editor.classList.contains("no-hints")}">参数说明</button>
           <button type="button" id="reset-defaults">恢复默认值</button>
         </div>${description ? `<p>${description}</p>` : ""}
-        <fieldset class="${this.section === "zones" ? "zone-list" : this.section === "weather" ? "fields weather-fields" : "fields"}">
-          ${formFields(this.ha, this.draft, this.section)}
+        <fieldset class="${style[this.section] || "fields"}">
+          ${this.section === "daytime" ? daytimeFields(this.ha,this.draft,this.snapshot.settings,this.report?.rooms) :
+            this.section === "companion" ? companionFields(this.ha,this.draft,this.snapshot.settings) :
+            formFields(this.ha, this.draft, this.section)}
         </fieldset>
         <p role="alert" class="error"></p>
         <div class="actions"><small>保存全部分组后会重新加载采暖配置</small>
@@ -1444,8 +1996,12 @@ class ClimatePilotPanel extends HTMLElement {
         </div>
       </section>`;
     this.setupFieldHelp();
+    if (this.section === "zones") {
+      for (const card of this.editor.querySelectorAll("[data-zone]")) this.syncSlotNote(card);
+    }
     this.syncPresets();
     this.syncBurnerConfirmation();
+    this.syncCompanion();
   }
 
   syncBurnerConfirmation(bindingEdited = false) {
@@ -1512,8 +2068,159 @@ class ClimatePilotPanel extends HTMLElement {
     }
   }
 
+  updateReport() {
+    if (this.draft && this.section === "companion") {
+      const light = this.editor.querySelector(".companion-light");
+      if (light) light.textContent = companionLight(this.ha,this.draft);
+      return;
+    }
+    if (!this.draft || this.section !== "daytime") return;
+    const report = dayReport(this.ha,this.draft,this.snapshot.settings,this.report?.rooms);
+    const signals = this.editor.querySelector(".day-readings");
+    if (signals && signals.innerHTML !== report.signals) signals.innerHTML = report.signals;
+    const banner = this.editor.querySelector(".day-banner");
+    const rooms = this.editor.querySelector(".day-rooms");
+    if (banner && banner.innerHTML !== report.banner) banner.innerHTML = report.banner;
+    if (rooms && rooms.innerHTML !== report.table) rooms.innerHTML = report.table;
+  }
+
+  syncSlotNote(card) {
+    const room = this.draft.zones[card.dataset.zone];
+    const sun = card.querySelector("[name=sun_exposed]");
+    if (sun) {
+      sun.disabled = !hasWeather(room);
+      if (sun.disabled && scheduleRows(room.slots)?.length) sun.checked = room.sun_exposed = false;
+    }
+    const note = card.querySelector(".slot-note");
+    const r = dayResult(this.ha,room);
+    note.textContent = !hasWeather(room) ? "" :
+      room.mode !== "auto" ? "切回自动模式后执行天气调温" :
+      this.draft.daytime?.mode === "off" ? "天气调温已关闭，按最低温度执行" :
+      JSON.stringify(room) !== JSON.stringify(this.snapshot.settings.zones[card.dataset.zone]) ||
+        JSON.stringify(this.draft.daytime) !== JSON.stringify(this.snapshot.settings.daytime) ? "保存后按新日程计算" :
+      r?.target != null ? `${r.slot} · ${r.mode === "preview" ? "预览" : "建议"} ${degree(r.target)} · 计划 ${degree(r.effective)}` :
+      r?.next ? `${r.next.slot} · 预估 ${degree(r.next.base)}` : r?.reason || "等待预报";
+  }
+
+  editSlot(card) {
+    const lines = [...card.querySelectorAll("[data-slot]")];
+    const times = new Set();
+    const text = lines.map(line => {
+      const start = line.querySelector("[data-slot-time]");
+      const weather = line.querySelector("[data-slot-kind]").value === "weather";
+      const input = line.querySelector("[data-slot-temp]");
+      input.step = weather ? "0.5" : "any";
+      input.min = weather ? "5" : "";
+      input.max = weather ? "35" : "";
+      input.setAttribute("aria-label", `${start.value} ${weather ? "最低温度" : "固定温度"}`);
+      start.setCustomValidity(times.has(start.value) ? "开始时间不能重复" : "");
+      times.add(start.value);
+      return `${start.value}=${input.value}${weather ? "@weather" : ""}`;
+    });
+    const field = card.querySelector("[name=slots]");
+    field.value = text.join(" / ");
+    this.editField(field);
+  }
+
+  slotAction(button) {
+    const card = button.closest("[data-zone]");
+    const list = card.querySelector(".slot-list");
+    const source = card.querySelector(".slot-text");
+    const field = source.querySelector("textarea");
+    if (button.hasAttribute("data-format")) {
+      if (list.hidden) {
+        const rows = scheduleRows(field.value);
+        if (!rows?.length) {
+          field.setCustomValidity("请填写有效的时间和温度，例如 09:00=19@weather");
+          field.reportValidity();
+          return;
+        }
+        list.querySelectorAll("[data-slot]").forEach(el => el.remove());
+        list.querySelector(".slot-tools").insertAdjacentHTML("beforebegin", rows.map(slotLine).join(""));
+        this.editSlot(card);
+      }
+      list.hidden = !list.hidden;
+      source.hidden = !list.hidden;
+      for (const input of list.querySelectorAll("input,select")) input.disabled = list.hidden;
+      button.textContent = list.hidden ? "时间表" : "文本编辑";
+    } else if (button.hasAttribute("data-add-slot")) {
+      const used = new Set([...list.querySelectorAll("[data-slot-time]")].map(f => f.value));
+      const next = Array.from({length:24},(_,i) => String((i+12)%24).padStart(2,"0") + ":00")
+        .find(t => !used.has(t)) || "";
+      const later = [...list.querySelectorAll("[data-slot]")].find(line => line.querySelector("[data-slot-time]").value > next);
+      const anchor = later || button.parentElement;
+      anchor.insertAdjacentHTML("beforebegin",slotLine({time:next,temp:20,weather:false}));
+      this.editSlot(card);
+      anchor.previousElementSibling.querySelector("[data-slot-time]").focus();
+    } else if (list.querySelectorAll("[data-slot]").length > 1) {
+      button.closest("[data-slot]").remove();
+      this.editSlot(card);
+    } else {
+      card.querySelector(".slot-note").textContent = "每日时间表至少保留一个时段";
+    }
+  }
+
+  editDaytime(input) {
+    const day = this.draft.daytime;
+    const value = input.type === "number" ? num(input.value) :
+      input.type === "checkbox" ? input.checked : input.value || null;
+    if (input.dataset.cell) {
+      const [i,j] = input.dataset.cell.split(",");
+      day.matrix[i][j] = value;
+    } else {
+      day[input.name] = value;
+      if (input.name === "early_restore") this.editor.querySelector("[name=restore_time]").disabled = !value;
+    }
+    this.editor.querySelector("#save").disabled = !this.dirty;
+    this.updateReport();
+  }
+
+  syncCompanion() {
+    if (this.section !== "companion") return;
+    const c = this.draft.companion;
+    const find = s => this.editor.querySelector(s);
+    const zone = this.draft.zones.find(z => z.zone_id === c.zone_id);
+    const bound = c.mode !== "off" && zone;
+    find("[data-adjust='-1']").disabled = c.cap != null && c.cap - .5 < (bound ? zone.min_temp : 5);
+    find("[data-adjust='1']").disabled = c.cap != null && c.cap + .5 > (bound ? zone.max_temp : 35);
+    find(".companion-note").textContent = companionIssue(this.draft,this.snapshot.settings);
+    find("[name=window_minutes]")?.setCustomValidity(c.window_minutes <= 2*c.burn_minutes ?
+      "判断窗口必须大于单次燃烧阈值的两倍" : "");
+  }
+
+  redrawCompanion(selector) {
+    const open = this.editor.querySelector(".companion-fields details").open;
+    this.renderEditor();
+    this.editor.querySelector(".companion-fields details").open = open;
+    this.editor.querySelector(selector).focus({preventScroll:true});
+  }
+
+  editCompanion(input) {
+    const c = this.draft.companion;
+    const rooms = companionRooms(this.draft);
+    if (input.name === "zone_id") {
+      const first = !c.zone_id;
+      c.zone_id = input.value || null;
+      c.trigger_ids = c.zone_id ? rooms.map(z => z.zone_id)
+        .filter(id => id !== c.zone_id && (first || c.trigger_ids.includes(id))) : [];
+      return this.redrawCompanion("#companion-room");
+    }
+    if (input.name === "trigger_ids") {
+      c.trigger_ids = [...this.editor.querySelectorAll("[name=trigger_ids]:checked")].map(el => el.value);
+      this.editor.querySelector(".companion-preview").innerHTML = companionExample(c,rooms);
+    } else {
+      c[input.name] = input.type === "checkbox" ? input.checked : num(input.value);
+    }
+    this.syncCompanion();
+    this.editor.querySelector("#save").disabled = !this.dirty;
+  }
+
   editField(input) {
-    if (!input.name || !this.draft || this.saving) return;
+    if (!this.draft || this.saving) return;
+    if (input.closest("[data-slot]")) return this.editSlot(input.closest("[data-zone]"));
+    if (this.section === "daytime") return this.editDaytime(input);
+    if (this.section === "companion") return this.editCompanion(input);
+    if (!input.name) return;
     const zone = input.closest("[data-zone]");
     const obj = zone ? this.draft.zones[Number(zone.dataset.zone)] : this.draft;
     let value = input.value;
@@ -1535,7 +2242,9 @@ class ClimatePilotPanel extends HTMLElement {
         new Option(text, id, false, id === (this.draft[peer] ?? ""))));
     }
     if (["boiler_entity","burner_state_entity"].includes(input.name)) this.syncBurnerConfirmation(true);
+    if (zone) this.syncSlotNote(zone);
     if (input.name === "slots") {
+      input.setCustomValidity("");
       for (const button of zone.querySelectorAll("[data-schedule]")) {
         button.setAttribute("aria-pressed", String(schedulePresets[button.dataset.schedule][1] === value));
       }
@@ -1572,27 +2281,66 @@ class ClimatePilotPanel extends HTMLElement {
       const show = !this.editor.classList.toggle("no-hints");
       button.setAttribute("aria-checked", String(show));
       this.draw();
+    } else if (button.matches("[data-format],[data-add-slot],[data-del-slot]")) {
+      this.slotAction(button);
+    } else if (button.dataset.companionMode) {
+      const invalid = this.editor.querySelector(".companion-advanced [name=window_minutes]:invalid,.companion-advanced [name=burn_minutes]:invalid");
+      if (invalid) {
+        invalid.closest("details").open = true;
+        invalid.reportValidity();
+        return;
+      }
+      this.draft.companion.mode = button.dataset.companionMode;
+      this.redrawCompanion("[data-companion-mode][aria-pressed=true]");
+    } else if (button.dataset.adjust) {
+      const input = this.editor.querySelector("#companion-cap");
+      if (!input.value) input.value = defaults.companion.cap;
+      else input.stepUp(Number(button.dataset.adjust));
+      input.value = input.valueAsNumber.toFixed(1);
+      this.editCompanion(input);
+    } else if (button.dataset.pref || button.dataset.dayMode) {
+      const d = this.draft.daytime;
+      if (button.dataset.dayMode) d.mode = button.dataset.dayMode;
+      else {
+        if (button.dataset.pref === "custom" && !d.matrix) d.matrix = presetMatrix(d.preset);
+        d.preset = button.dataset.pref;
+      }
+      this.renderEditor();
     } else if (button.id === "reset-defaults") {
       const text = {
         bindings:"仅恢复室外读数有效期，保留绑定和核验。",
         weather:"恢复曲线、供水上下限、夜间降温和室温反馈，保留补偿模式。",
+        daytime:"恢复均衡偏好和保护参数，清除自定义矩阵，保留模式、绑定、房间日程和供水曲线。",
+        companion:"恢复温度上限、时间参数和日照保护，保留陪伴模式与房间选择。",
         zones:"恢复所有房间的温控参数和覆盖策略，保留房间、实体、模式和日程。",
         energy:"仅恢复采暖度日基准温度，保留燃气表。",
       }[this.section] || "只影响当前分组。";
       if (!window.confirm(`恢复「${sections[this.section][0]}」默认值？${text}保存后生效。`)) return;
       if (this.section === "zones") {
         for (const zone of this.draft.zones) Object.assign(zone, defaults.room);
+      } else if (["daytime","companion"].includes(this.section)) {
+        Object.assign(this.draft[this.section],defaults[this.section]);
       } else {
         Object.assign(this.draft, defaults[this.section]);
       }
       this.renderEditor();
-    } else if (button.dataset.section) {
-      this.section = button.dataset.section;
+    } else if (button.dataset.section || button.matches("[data-strategy],[data-open-zones]")) {
+      const invalid = this.editor.querySelector(".slot-list :invalid");
+      if (invalid) {
+        invalid.reportValidity();
+        return;
+      }
+      this.section = button.dataset.section || "zones";
       this.renderEditor();
       this.scrollTop = 0;
+      this.editor.querySelector(`[data-section="${this.section}"]`)?.focus({preventScroll:true});
     } else if (button.dataset.schedule !== undefined) {
       const field = button.closest("[data-zone]").querySelector("[name=slots]");
+      const card = button.closest("[data-zone]");
       field.value = schedulePresets[button.dataset.schedule][1];
+      const list = card.querySelector(".slot-list");
+      list.querySelectorAll("[data-slot]").forEach(el => el.remove());
+      list.querySelector(".slot-tools").insertAdjacentHTML("beforebegin",scheduleRows(field.value).map(slotLine).join(""));
       this.editField(field);
     } else if (button.dataset.preset !== undefined && !button.disabled) {
       const {points} = curvePresets[button.dataset.preset];
@@ -1605,6 +2353,7 @@ class ClimatePilotPanel extends HTMLElement {
     } else if (button.id === "add-zone") {
       this.draft.zones.push({
         zone_id:"", entity_id:"", name:"", mode:"auto", ...defaults.room,
+        ...(this.draft.daytime ? {sun_exposed:false} : {}),
         slots:"06:00=22 / 09:00=19 / 17:00=22 / 23:00=20",
       });
       this.renderEditor();
@@ -1631,7 +2380,27 @@ class ClimatePilotPanel extends HTMLElement {
       if (same(base[key],merged[key])) merged[key] = value;
       else if (!same(value,merged[key])) conflict = true;
     }
+    // Review an automatic plan if neither editor saw this combination of
+    // weather settings, sources and participating thermostats before saving.
+    const weatherPlan = s => [
+      s.daytime, s.outdoor_temperature_entity,
+      s.zones.filter(hasWeather).map(z => [z.zone_id,z.entity_id,z.mode,z.slots,z.sun_exposed]).sort(),
+    ];
+    const daytimeConflict = merged.daytime?.mode === "auto" &&
+      !same(weatherPlan(merged),weatherPlan(this.draft)) && !same(weatherPlan(merged),weatherPlan(latest.settings));
     const bindingChanged = ["boiler_entity","burner_state_entity"].some(k => base[k] !== latest.settings[k]);
+    // A zone can keep its ID when the bound thermostat changes. Never apply a
+    // stale companion choice to the new thermostat during an automatic retry.
+    const c = this.draft.companion;
+    if (c && c.mode !== "off" && !same(c,base.companion)) {
+      const identity = (settings,id) => settings.zones.find(z => z.zone_id === id)?.entity_id;
+      const rebound = [c.zone_id,...c.trigger_ids].some(id => identity(base,id) !== identity(latest.settings,id));
+      if (rebound || bindingChanged || base.dhw_burner_state_entity !== latest.settings.dhw_burner_state_entity ||
+          base.daytime?.lux_entity !== latest.settings.daytime?.lux_entity) {
+        merged.companion = latest.settings.companion;
+        conflict = true;
+      }
+    }
     if (bindingChanged) {
       for (const key of ["boiler_entity","burner_state_entity","burner_confirmed",...Object.keys(checks)]) {
         merged[key] = latest.settings[key];
@@ -1639,11 +2408,13 @@ class ClimatePilotPanel extends HTMLElement {
       this.section = "bindings";
     }
     this.draft = merged;
+    if (["daytime","companion"].includes(this.section) && !merged[this.section]) this.section = "zones";
     this.snapshot = latest;
     this.recheck = false;
-    if (conflict || bindingChanged || !this.dirty) {
+    if (conflict || bindingChanged || daytimeConflict || !this.dirty) {
       this.renderEditor();
       throw Error(bindingChanged ? "热源或燃烧实体已变更，请重新确认用途" :
+        daytimeConflict ? "天气调温与其他页面的修改冲突，请核对自动调节的房间、温控器和日程后再保存" :
         conflict ? "部分设置已在其他页面更改，冲突项已显示最新值，请核对后再保存" : "设置已是最新值");
     }
   }
@@ -1671,9 +2442,22 @@ class ClimatePilotPanel extends HTMLElement {
       return;
     }
     const {settings} = this.snapshot;
+    const issue = companionIssue(this.draft,settings);
+    if (issue) {
+      error.textContent = issue;
+      error.scrollIntoView({block:"nearest"});
+      return;
+    }
     const removed = settings.zones.filter(old => !this.draft.zones.some(z => z.zone_id === old.zone_id));
     const warning = removed.length ? `将停止协调：${removed.map(z => z.name).join("、")}。` : "";
-    if (!window.confirm(`${warning}保存全部修改并重新加载采暖配置？`)) return;
+    const changed = key => JSON.stringify(settings[key]) !== JSON.stringify(this.draft[key]);
+    const edited = [changed("zones") && "房间与日程", changed("daytime") && "天气调温",
+      changed("companion") && "陪伴供暖",
+      [...Object.keys(defaults.weather),"weather_mode"].some(changed) && "锅炉供水"].filter(Boolean);
+    const scope = edited.length ? `涉及${edited.join("、")}。` : "";
+    const aux = this.draft.companion && this.draft.companion.mode !== "off" && this.draft.zones.some(z => z.aux_load)
+      ? "陪伴期间暂停原辅助负载，关闭后恢复原规则。" : "";
+    if (!window.confirm(`${warning}${scope}${aux}保存全部修改并重新加载采暖配置？`)) return;
     const session = this.session;
     this.saving = this.backButton.disabled = true;
     this.editor.querySelector(".error").textContent = "";
@@ -1706,6 +2490,7 @@ class ClimatePilotPanel extends HTMLElement {
       alert.textContent = error?.message || "保存失败，请重新读取配置并核对结果。";
       for (const el of this.editor.querySelectorAll("button,fieldset")) el.disabled = false;
       this.syncPresets();
+      this.syncCompanion();
       this.editor.querySelector("#save").textContent = "保存设置";
       this.editor.querySelector("#save").disabled = !this.dirty;
       alert.scrollIntoView({block:"nearest"});
@@ -1812,6 +2597,9 @@ class ClimatePilotPanel extends HTMLElement {
     this.ha = hass;
     if ((account || !hass.user?.is_admin) && !this.editor.hidden) this.closeEditor();
     if (this.draft && (changed || hass.connected === false)) this.recheck = true;
+    if (this.draft && update) {
+      for (const card of this.editor.querySelectorAll("[data-zone]")) this.syncSlotNote(card);
+    }
     this.settingsButton.hidden = !hass.user?.is_admin || !this.editor.hidden;
     const previous = this.controls;
     this.controls = heatingControls(hass);
@@ -1835,6 +2623,7 @@ class ClimatePilotPanel extends HTMLElement {
   }
 
   renderDashboard() {
+    this.updateReport();
     const markup = dashboard(this.ha, this.controls, this.report, this.readError);
     if (this.markup !== markup) {
       const open = new Set([...this.main.querySelectorAll("details[open]")].map(d => d.dataset.detail));

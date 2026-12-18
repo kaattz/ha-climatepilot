@@ -146,6 +146,10 @@ def explain_zone(zone: ZoneState, decision: SetpointDecision | None, *, demandin
         if zone.manual_override:
             policy = zone.manual_override.policy
             text += f"（恢复策略：{_POLICIES.get(policy, policy)}）"
+    elif decision.source == c.SOURCE_COMPANION:
+        text = f"陪伴供暖 {target:.1f}℃（正常目标 {decision.base:.1f}℃）"
+    elif decision.source == c.SOURCE_DAYTIME:
+        text = f"天气调温 {target:.1f}℃（日程最低 {decision.base:.1f}℃）"
     else:
         if decision.source == c.SOURCE_FIXED_MODE or zone.mode in _MODES:
             source = f"固定模式（{_MODES.get(zone.mode, zone.mode)}）"

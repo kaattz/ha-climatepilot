@@ -1942,6 +1942,75 @@ def test_effective_setpoint_sensor_explains_value() -> None:
     assert attributes["reason_codes"] == ["schedule_transition"]
 
 
+def test_weather_preview_only_shows_the_rooms_own_suggestion() -> None:
+    coordinator = FakeCoordinator(compensation=FakeCompensation())
+    entity = EffectiveSetpointSensor(coordinator, "living_room")
+    assert "daytime" not in entity.extra_state_attributes
+    coordinator.daytime_status = {
+        "mode": "preview",
+        "zones": {
+            "living_room": {
+                "target": 20.5,
+                "reason": "持续强光",
+                "indoor": 20.6,
+                "outdoor": 6,
+                "lux": 9000,
+                "tomorrow": {"base": 21, "source": "weather.private", "backup": True},
+            },
+            "study": {"target": 22},
+        },
+    }
+    assert entity.extra_state_attributes["daytime"] == {
+        "mode": "preview",
+        "target": 20.5,
+        "reason": "持续强光",
+        "tomorrow": {"base": 21, "backup": True},
+    }
+    assert entity.native_value == 21.5
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "生活热水正在燃烧",
+        "等待两路有效且独立的燃烧信号",
+        "触发房间状态不适用",
+        "触发房间、时段或正常目标已改变 · 正在恢复正常设定",
+        "主卧正在请求 · sensor.private",
+    ],
+)
+def test_companion_sensor_publishes_only_room_local_information(reason: str) -> None:
+    coordinator = FakeCoordinator(compensation=FakeCompensation())
+    entity = EffectiveSetpointSensor(coordinator, "living_room")
+    status = {
+        "phase": "blocked",
+        "reason": reason,
+        "normal": 19,
+        "target": None,
+        "actual": 19,
+        "request": False,
+        "trigger_id": "master_bedroom",
+        "private": {"entity_id": "sensor.private"},
+    }
+    coordinator.companion = SimpleNamespace(status={"living_room": status})
+    assert entity.extra_state_attributes["companion"] == {
+        "phase": "blocked",
+        "reason": "陪伴条件未满足",
+        "normal": 19,
+        "target": None,
+    }
+    assert status["reason"] == reason
+    other = EffectiveSetpointSensor(coordinator, "master_bedroom")
+    assert "companion" not in other.extra_state_attributes
+    for local in (
+        "已达到陪伴温度上限",
+        "本房间未发出供暖请求 · 正在恢复正常设定",
+        "无法确认设定来源。请核对温控器",
+    ):
+        status["reason"] = local
+        assert entity.extra_state_attributes["companion"]["reason"] == local
+
+
 def test_effective_setpoint_falls_back_to_zone_state() -> None:
     """Before the first arbitration the zone's own value is the honest answer."""
     coordinator = FakeCoordinator(compensation=FakeCompensation())

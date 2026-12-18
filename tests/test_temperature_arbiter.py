@@ -85,6 +85,49 @@ def test_schedule_slot_wins_when_no_override(arbiter, schedule):
     assert decision.source == SOURCE_SCHEDULE
 
 
+def test_weather_slot_replaces_only_schedule_adjustments(arbiter):
+    schedule = Schedule(
+        slots=(
+            ScheduleSlot(at=time(9), setpoint=19, weather=True),
+            ScheduleSlot(at=time(17), setpoint=22),
+        )
+    )
+    zone = make_zone(config_max_temp=22)
+    before = active_slot_key(schedule, at(9))
+    decision = arbiter.arbitrate(
+        zone, at(10), schedule=schedule, daytime_target=21.5, cold_adjustment=1, aux_delta=0.5
+    )
+    assert decision.source == "daytime"
+    assert (decision.base, decision.effective, decision.adjustment_delta) == (19, 21.5, 2.5)
+    assert active_slot_key(schedule, at(10)) == before
+    assert arbiter.arbitrate(zone, at(11), schedule=schedule, daytime_target=17).effective == 19
+    assert arbiter.arbitrate(zone, at(12), schedule=schedule, daytime_target=25).effective == 22
+    assert (
+        arbiter.arbitrate(zone, at(17), schedule=schedule, daytime_target=19).source
+        == SOURCE_SCHEDULE
+    )
+    zone.mode = ZONE_MODE_AWAY
+    assert (
+        arbiter.arbitrate(zone, at(11), schedule=schedule, daytime_target=22).source
+        == SOURCE_FIXED_MODE
+    )
+    arbiter.note_external_change(zone, 20, at(11))
+    assert arbiter.arbitrate(zone, at(12), schedule=schedule, daytime_target=22).effective == 20
+
+
+def test_weather_slot_never_rounds_minimum_down_to_device_step(arbiter):
+    zone = make_zone(target_step=1.0)
+    schedule = Schedule(slots=(ScheduleSlot(at=time(9), setpoint=20.5, weather=True),))
+    decision = arbiter.arbitrate(zone, at(10), schedule=schedule, daytime_target=20.5)
+    assert decision.effective == 21
+    fallback = arbiter.arbitrate(zone, at(10), schedule=schedule, daytime_fallback=True)
+    assert fallback.effective == 21
+    assert fallback.source == SOURCE_SCHEDULE
+    assert arbiter.arbitrate(zone, at(10), schedule=schedule).effective == 20
+    fixed = Schedule(slots=(ScheduleSlot(at=time(9), setpoint=20.5),))
+    assert arbiter.arbitrate(zone, at(10), schedule=fixed).effective == 20
+
+
 def test_schedule_slot_snaps_to_device_step(arbiter):
     schedule = Schedule(slots=(ScheduleSlot(at=time(6, 0), setpoint=22.3),))
     decision = arbiter.arbitrate(make_zone(), at(8), schedule=schedule)

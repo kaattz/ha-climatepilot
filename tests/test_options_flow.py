@@ -24,6 +24,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from test_config_flow import (
+    BEDROOM,
     BOILER,
     LIVING,
     OUTDOOR,
@@ -646,6 +647,118 @@ def test_schedule_round_trips_through_text() -> None:
     slots = parse_schedule_text("06:00=22 / 09:00=19 / 17:00=22 / 23:00=20")
     text = of.format_schedule_text(slots)
     assert parse_schedule_text(text) == slots
+
+
+def test_weather_slot_preserves_fixed_slots_and_roundtrips_through_options() -> None:
+    text = "06:00=22 / 09:15=19.5@weather / 17:00=22"
+    flow = make_options_flow(entry_with(), build_hass())
+    flow._zone_id = "living_room"
+    data = expect_saved(run(submit(flow, of.STEP_SCHEDULE, {CONF_ZONE_SLOTS: text})))
+    zone = data[CONF_ZONES][0]
+    assert of.zone_schedule_text(zone) == text
+    stored = zone[CONF_ZONE_SCHEDULE]
+    assert stored["slots"][0] == {"at": "06:00:00", "setpoint": 22, "days": []}
+    assert stored["slots"][1]["weather"] is True
+    schedule = Schedule.from_dict(stored)
+    assert [slot.weather for slot in schedule.slots] == [False, True, False]
+    assert not parse_schedule_text("09:15=19.5@weather / 09:15=19")[0].weather
+    for invalid in ("09:15=19@sun", "09:15=19.1@weather", "09:15=60@weather"):
+        with pytest.raises(ScheduleFormatError):
+            parse_schedule_text(invalid)
+
+
+def test_options_cannot_remove_last_weather_period_while_enabled() -> None:
+    zone = zone_block()
+    zone.update(
+        sun_exposed=True, schedule=of.schedule_config(parse_schedule_text("09:00=19@weather"))
+    )
+    flow = make_options_flow(entry_with(zones=[zone], daytime={"mode": "preview"}), build_hass())
+    flow._zone_id = "living_room"
+    replaced = run(submit(flow, of.STEP_SCHEDULE, {CONF_ZONE_SLOTS: "09:00=20"}))
+    assert replaced["errors"] == {"base": "daytime_schedule_required"}
+    assert flow.config[CONF_ZONES] == [zone]
+    removed = run(submit(flow, of.STEP_ZONES, {CONF_ZONES: []}))
+    assert removed["errors"] == {"base": "daytime_schedule_required"}
+    assert flow.config[CONF_ZONES] == [zone]
+    off = make_options_flow(entry_with(zones=[zone]), build_hass())
+    off._zone_id = "living_room"
+    result = expect_saved(run(submit(off, of.STEP_SCHEDULE, {CONF_ZONE_SLOTS: "09:00=20"})))
+    assert not result[CONF_ZONES][0].get("sun_exposed")
+
+
+def test_options_preserve_companion_rooms_and_temperature_limits_on_retry() -> None:
+    rooms = [zone_block(), zone_block(BEDROOM, "bedroom")]
+    companion = {
+        "mode": "sync",
+        "zone_id": "living_room",
+        "trigger_ids": ["bedroom"],
+        "sun_guard": False,
+        "cap": 22,
+    }
+    flow = make_options_flow(entry_with(zones=rooms, companion=companion), build_hass())
+    removed = run(submit(flow, of.STEP_ZONES, {CONF_ZONES: [LIVING]}))
+    assert removed["errors"] == {"base": "companion_conflict"}
+    assert flow.config[CONF_ZONES] == rooms
+    flow._zone_id = "living_room"
+    narrowed = run(submit(flow, of.STEP_ZONE_DETAIL, {CONF_ZONE_MAX_TEMP: 21}))
+    assert narrowed["errors"] == {"base": "companion_conflict"}
+    assert flow.config[CONF_ZONES] == rooms
+    renamed = expect_saved(run(submit(flow, of.STEP_ZONE_DETAIL, {CONF_ZONE_NAME: "Lounge"})))
+    assert renamed["companion"] == companion
+    assert renamed[CONF_ZONES][0][CONF_ZONE_NAME] == "Lounge"
+
+
+def test_new_room_before_existing_room_cannot_take_its_id() -> None:
+    # The room ID outlives an entity rebind. Saving a new room first must not
+    # duplicate that ID or silently transfer a companion role.
+    hass = build_hass()
+    hass.add_climate("climate.replacement")
+    rooms = [zone_block("climate.replacement", "living_room"), zone_block(BEDROOM, "bedroom")]
+    companion = {
+        "mode": "sync",
+        "zone_id": "living_room",
+        "trigger_ids": ["bedroom"],
+        "sun_guard": False,
+        "cap": 22,
+    }
+    flow = make_options_flow(entry_with(zones=rooms, companion=companion), hass)
+    selected = [LIVING, "climate.replacement", BEDROOM]
+    saved = expect_saved(run(submit(flow, of.STEP_ZONES, {CONF_ZONES: selected})))
+    assert [z[CONF_ZONE_ID] for z in saved[CONF_ZONES]] == [
+        "living_room_2",
+        "living_room",
+        "bedroom",
+    ]
+    assert saved["companion"] == companion
+
+
+def test_options_cannot_remove_the_water_signal_used_by_smart_mode() -> None:
+    hass = build_hass()
+    hass.states.set("sensor.ch", "Standby", {})
+    hass.states.set("sensor.dhw", "Standby", {})
+    entry = entry_with(
+        zones=[zone_block(), zone_block(BEDROOM, "bedroom")],
+        companion={
+            "mode": "smart",
+            "zone_id": "living_room",
+            "trigger_ids": ["bedroom"],
+            "sun_guard": False,
+            "cap": 22,
+        },
+    )
+    bound = expect_saved(
+        run(
+            submit(
+                make_options_flow(entry, hass),
+                of.STEP_HEAT_SOURCE,
+                {"burner_state_entity": "sensor.ch", "dhw_burner_state_entity": "sensor.dhw"},
+            )
+        )
+    )
+    flow = make_options_flow(entry_with(**bound), build_hass())
+    cleared = run(submit(flow, of.STEP_HEAT_SOURCE, {"dhw_burner_state_entity": None}))
+    assert cleared["errors"] == {"base": "companion_conflict"}
+    assert flow.config["dhw_burner_state_entity"] == "sensor.dhw"
 
 
 # ---------------------------------------------------------------------------

@@ -134,6 +134,8 @@ class ZoneCoordinator:
         zone: ZoneState,
         snapshot: ClimateSnapshot | None,
         now: datetime,
+        *,
+        user_setpoint: bool = False,
     ) -> SyncOutcome:
         """Fold a device readback into the zone's arbitration state.
 
@@ -179,53 +181,70 @@ class ZoneCoordinator:
 
         previous = zone.actual_setpoint
 
-        # --- Is this readback explained by a command we issued? ------------
-        # Three distinct cases, each with a different safe answer:
-        #
-        # 1. It matches a command still inside its confirmation window -> our
-        #    echo (design doc 4.4.2, test 13.2).
-        # 2. It matches a command whose service call *failed* -> still our echo.
-        #    The device may well have applied it, and mistaking it for a manual
-        #    change would freeze the room on a value we chose ourselves.
-        # 3. It matches a command the user has already superseded -> void. A
-        #    late echo must never undo a newer manual change (test 13.3).
-        #
-        # Anything else is an external change. That deliberately includes a
-        # value matching a *successful* command whose window has expired: after
-        # that point we can no longer tell our echo from a person entering the
-        # same number, and design doc 11 requires protecting the possible
-        # manual operation.
-        pending = zone.pending_command
-        last_command = zone.last_command
-
-        if pending is not None and pending.matches(value, now=now):
-            return self._accept_echo(zone, pending, value, now)
-
-        if last_command is not None and last_command.matches(value):
+        # Command ownership and the physical reading are separate. Even a
+        # superseded echo changes what the thermostat is actually set to.
+        zone.actual_setpoint = value
+        command = zone.pending_command or zone.last_command
+        trial = zone.trial_command
+        observed = snapshot.last_updated or now
+        grace = timedelta(seconds=self.echo_grace)
+        matches_trial = (
+            trial is not None
+            and trial.zone_id == zone.zone_id
+            and trial.entity_id == snapshot.entity_id == zone.entity_id
+            and trial.issued_at <= observed <= min(now, trial.expires_at + grace)
+            and trial.matches(value)
+        )
+        if matches_trial:
+            # Consume the original write once, even if a newer write owns
+            # last_command or the user has already ended the session.
+            zone.trial_command = None
+            if user_setpoint and command is not None and command.request_id == trial.request_id:
+                zone.last_command = None
+        if (
+            command is not None
+            and not command.confirmed
+            and not user_setpoint
+            and command.entity_id == snapshot.entity_id == zone.entity_id
+            and command.zone_id == zone.zone_id
+            and command.matches(value)
+        ):
+            reported = snapshot.last_updated
+            if reported is None or not command.issued_at < reported <= now:
+                reported = now
             superseded = (
                 zone.last_external_change is not None
-                and zone.last_external_change > last_command.issued_at
+                and zone.last_external_change > command.issued_at
             )
-            if superseded:
+            grace_end = command.expires_at + grace
+            if superseded and reported <= grace_end:
+                zone.pending_command = None
+                command.confirmed = True
                 return SyncOutcome(
                     kind=SYNC_UNCHANGED,
                     zone_id=zone.zone_id,
                     value=value,
                     reason_codes=(REASON_LATE_ECHO,),
                 )
-            if last_command.failed:
-                # A failed write may still have reached the device. Its echo is
-                # recognised for a bounded grace period after the confirmation
-                # window - long enough for a slow KNX readback, short enough
-                # that an unrelated later entry of the same value is still
-                # treated as the user's.
-                grace_end = last_command.expires_at + timedelta(seconds=self.echo_grace)
-                if now <= grace_end:
-                    return self._accept_echo(zone, last_command, value, now)
+            # Only a failed call or the exact outstanding companion trial
+            # gets a grace period. A late trial may restore, never escalate.
+            on_time = zone.pending_command is command and reported <= command.expires_at
+            recoverable = command.failed or (
+                matches_trial and trial.request_id == command.request_id
+            )
+            if not superseded and (on_time or (recoverable and reported <= grace_end)):
+                return self._accept_echo(zone, command, value, reported)
 
-        zone.actual_setpoint = value
+        # The old trial can update the physical reading only. It owns neither
+        # the user's current target nor a pending restore or corrective write.
+        if matches_trial and not user_setpoint:
+            return SyncOutcome(SYNC_ECHO, zone.zone_id, value, (REASON_LATE_ECHO,))
 
-        if previous is not None and abs(previous - value) <= self._tolerance(zone):
+        if (
+            previous is not None
+            and abs(previous - value) <= self._tolerance(zone)
+            and not (matches_trial and user_setpoint)
+        ):
             return SyncOutcome(kind=SYNC_UNCHANGED, zone_id=zone.zone_id, value=value)
 
         # --- Genuine external change --------------------------------------
@@ -364,13 +383,10 @@ class ZoneCoordinator:
         plan: WriteDecision,
         now: datetime,
         request_id: str,
+        *,
+        trial: bool = False,
     ) -> PendingCommand:
-        """Record that a write was issued, opening its confirmation window.
-
-        The command is also retained in ``last_command`` so that a readback
-        arriving after the window still counts as our own echo rather than
-        being mistaken for a manual change.
-        """
+        """Reserve one write, retaining trial attribution across later writes."""
         pending = PendingCommand(
             request_id=request_id,
             zone_id=zone.zone_id,
@@ -382,6 +398,8 @@ class ZoneCoordinator:
         )
         zone.pending_command = pending
         zone.last_command = pending
+        if trial:
+            zone.trial_command = pending
         zone.last_write_at = now
         zone.effective_setpoint = plan.target
         return pending
@@ -420,7 +438,9 @@ class ZoneCoordinator:
     # ------------------------------------------------------------------
     # Housekeeping
     # ------------------------------------------------------------------
-    def expire_pending(self, zones: list[ZoneState], now: datetime) -> list[str]:
+    def expire_pending(
+        self, zones: list[ZoneState], now: datetime, *, mark_stale: bool = True
+    ) -> list[str]:
         """Drop pending commands that blew their confirmation window.
 
         The zone is flagged ``stale`` rather than silently rewritten: a readback
@@ -428,16 +448,58 @@ class ZoneCoordinator:
         """
         stale: list[str] = []
         for zone in zones:
+            trial = zone.trial_command
+            if trial and now > trial.expires_at + timedelta(seconds=self.echo_grace):
+                zone.trial_command = None
             pending = zone.pending_command
             if pending is None:
                 continue
             if not pending.is_expired(now):
                 continue
             zone.pending_command = None
-            if zone.feedback_quality == FEEDBACK_VALID:
+            if mark_stale and zone.feedback_quality == FEEDBACK_VALID:
                 zone.feedback_quality = FEEDBACK_STALE
             stale.append(zone.zone_id)
         return stale
+
+    def restore_commands(
+        self, zone: ZoneState, saved: dict, now: datetime, session_id: str | None
+    ) -> None:
+        """Restore attribution only, never dispatch a stored command again."""
+
+        def recent(key: str) -> PendingCommand | None:
+            raw = saved.get(key)
+            if not raw or (raw.get("zone_id"), raw.get("entity_id")) != (
+                zone.zone_id,
+                zone.entity_id,
+            ):
+                return None
+            cmd = PendingCommand.from_dict(raw)
+            if cmd.issued_at <= now <= cmd.expires_at + timedelta(seconds=self.echo_grace):
+                return cmd
+            return None
+
+        latest = recent("last_command")
+        trial = recent("trial_command")
+        # Earlier 0.8.0 snapshots only stored the most recent write.
+        if "trial_command" not in saved and latest and latest.request_id == session_id:
+            trial = latest
+        manual = zone.manual_override
+        if (
+            trial
+            and not trial.confirmed
+            and (
+                trial.request_id == session_id or (manual and manual.created_at >= trial.issued_at)
+            )
+        ):
+            zone.trial_command = trial
+            zone.last_write_at = trial.issued_at
+        # A restore and a trial may both still be in flight at takeover. Give
+        # each its own expiry, even if the companion session has already ended.
+        if latest and (zone.trial_command or (manual and manual.created_at >= latest.issued_at)):
+            zone.last_write_at = latest.issued_at
+            if not latest.confirmed:
+                zone.last_command = latest
 
     def mark_unavailable(self, zone: ZoneState) -> None:
         """Freeze a zone whose entity vanished."""

@@ -138,7 +138,7 @@
       },
       "schedule": {
         "title": "房间日程",
-        "description": "每项格式 HH:MM=温度，用 / 或换行分隔，例如 06:00=22 / 09:00=19 / 17:00=22 / 23:00=20。留空表示恢复默认日程（06:00=22 / 09:00=19 / 17:00=22 / 23:00=20）。",
+        "description": "每项格式 HH:MM=温度，用 / 或换行分隔。例如 06:00=22 / 09:00=19@weather / 17:00=22 表示 09:00 至 17:00 跟随天气调温，最低 19℃。请在 ClimatePilot 面板开启天气调温。留空恢复固定日程（06:00=22 / 09:00=19 / 17:00=22 / 23:00=20）。",
         "data": {
           "slots": "日程"
         }
@@ -225,7 +225,9 @@
       "no_hvac_modes": "该实体没有报告任何 hvac_modes，无法确认可安全控制。",
       "outdoor_not_found": "找不到该温度传感器实体。",
       "invalid_reminder_weather": "请选择支持逐日预报的天气实体。",
-      "invalid_schedule": "日程格式无效，请使用 HH:MM=温度，用 / 或换行分隔。",
+      "invalid_schedule": "请使用 HH:MM=温度，用 / 或换行分隔。带 @weather 的时段最低温为 5–35℃，以 0.5℃ 为步长。",
+      "daytime_schedule_required": "请保留至少一个天气调温时段，或先在 ClimatePilot 面板关闭天气调温。",
+      "companion_conflict": "此修改会使陪伴供暖的房间、温度上限或信号来源无效。请在 ClimatePilot 面板调整或关闭陪伴供暖后再试。",
       "invalid_curve": "请检查曲线参数。冷天供水不能低于暖天供水。夜间偏移须在 −10 到 0°C 之间，步长为 0.5°C。",
       "invalid_feedback": "请检查室温闭环开关。最大修正幅度须在 1 到 6°C 之间，步长为 0.5°C。",
       "invalid_range": "允许下限必须小于允许上限。",
@@ -330,6 +332,8 @@
           "manual": "手动覆盖",
           "fixed_mode": "固定模式",
           "schedule": "日程",
+          "daytime": "天气调温",
+          "companion": "陪伴供暖",
           "cold_adjustment": "寒潮修正",
           "aux_load": "辅助负载",
           "fallback": "缺省"

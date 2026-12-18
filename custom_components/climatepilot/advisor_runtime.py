@@ -349,7 +349,7 @@ class AdvisorRuntime:
             "pending": zone.pending_command is not None,
             "manual": bool(zone.manual_override and zone.manual_override.is_active(now)),
             "fixed": zone.mode != c.ZONE_MODE_AUTO,
-            "aux": zone.aux_load_enabled,
+            "aux": zone.aux_load_enabled or key == co.companion.excluded,
             "transition": not co._grace_elapsed
             or bool(
                 transition

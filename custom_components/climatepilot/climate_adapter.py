@@ -33,7 +33,7 @@ from numbers import Real
 from typing import Any
 
 from homeassistant.const import ATTR_TEMPERATURE
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import HomeAssistant, State, callback
 
 from .const import (
     DEFAULT_MAX_TEMP,
@@ -125,7 +125,10 @@ class ClimateAdapter:
         if states is None:  # pragma: no cover - defensive, hass always has states
             return self._missing(entity_id)
 
-        state_obj = states.get(entity_id)
+        return self.snapshot_from_state(entity_id, states.get(entity_id))
+
+    def snapshot_from_state(self, entity_id: str, state_obj: State | None) -> ClimateSnapshot:
+        """Decode an original state event without reading a newer HA state."""
         if state_obj is None:
             return self._missing(entity_id)
 

@@ -7,6 +7,7 @@ from math import isfinite
 from typing import Any
 
 import voluptuous as vol
+from homeassistant.components.weather import WeatherEntityFeature
 from homeassistant.core import HomeAssistant, valid_entity_id
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import selector
@@ -14,6 +15,8 @@ from homeassistant.helpers import selector
 from . import const as c
 from . import options_flow as form
 from .base import entity_id_for
+from .companion_settings import DEFAULT_COMPANION, check_companion_rooms, merge_companion
+from .daytime_settings import DEFAULT_DAYTIME, merge_daytime
 from .options_flow import burner_confirmed_at as burner_confirmed_at
 
 type Settings = dict[str, Any]
@@ -35,6 +38,7 @@ _SYSTEM = _fields(
     form.energy_schema({}),
 )
 _ROOM = _fields(form.zone_detail_schema({}))
+_ROOM["sun_exposed"] = (selector.BooleanSelector(), False)
 _SENSORS = (*form.BOILER_SENSOR_KEYS, c.CONF_OUTDOOR_TEMP_ENTITY, c.CONF_GAS_METER_ENTITY)
 
 
@@ -57,6 +61,11 @@ def export_settings(hass: HomeAssistant, config: Settings) -> Settings:
         config
     )
     settings[c.CONF_ZONES] = [_zone_settings(zone) for zone in form.zone_entries(config)]
+    for group, defaults in (("daytime", DEFAULT_DAYTIME), ("companion", DEFAULT_COMPANION)):
+        values = config.get(group) or {}
+        settings[group] = {
+            key: deepcopy(values.get(key, default)) for key, default in defaults.items()
+        }
     return settings
 
 
@@ -144,15 +153,75 @@ def _apply_zones(hass: HomeAssistant, config: Settings, rows: list[Settings]) ->
             try:
                 slots = form.parse_schedule_text(text)
             except form.ScheduleFormatError as err:
-                raise ValueError("日程格式应为 HH:MM=温度") from err
-            if not all(isfinite(item.setpoint) for item in slots):
-                raise ValueError("日程温度必须是有限数字")
+                raise ValueError(
+                    "请检查日程时间和温度。天气调温最低温范围为 5 至 35℃。每次调节 0.5℃"
+                ) from err
             changes[c.CONF_ZONE_SCHEDULE] = form.schedule_config(slots)
         if entity != zone[c.CONF_ZONE_ENTITY]:
             changes[c.CONF_ZONE_ID] = zid
             changes[c.CONF_ZONE_ENTITY] = entity
-        result.append({**zone, **changes})
+        updated = {**zone, **changes}
+        if updated.get("sun_exposed") and not form.has_weather_slot(updated):
+            if changes.get("sun_exposed"):
+                raise ValueError("开启阳光直晒前请先设置该房间的天气调温时段")
+            updated.pop("sun_exposed")
+        result.append(updated)
     return result
+
+
+def _check_daytime_sources(hass: HomeAssistant, before: Settings, values: Settings) -> None:
+    """Check new bindings and mode activation. Unrelated saves work with offline sensors."""
+    enabling = values["mode"] != "off" and values["mode"] != before["mode"]
+    for key in ("weather_entity", "backup_entity"):
+        entity = values[key]
+        if (
+            entity
+            and (enabling or entity != before[key])
+            and (
+                not valid_entity_id(entity)
+                or not form.supports_forecast(hass, entity, WeatherEntityFeature.FORECAST_HOURLY)
+            )
+        ):
+            raise ValueError("请选择支持逐小时预报的天气实体")
+    light = values["lux_entity"]
+    if light and (enabling or light != before["lux_entity"]):
+        _check_light(hass, light)
+
+
+def _check_light(hass: HomeAssistant, light: str) -> None:
+    state = (
+        hass.states.get(light) if valid_entity_id(light) and light.startswith("sensor.") else None
+    )
+    if state is None or str(state.attributes.get("unit_of_measurement")).lower() not in (
+        "lx",
+        "lux",
+    ):
+        raise ValueError("请选择单位为 lx 或 lux 的阳台照度传感器")
+
+
+def check_companion(hass: HomeAssistant, original: Settings, candidate: Settings) -> None:
+    """Validate the final bindings after room edits and burner confirmation in either editor."""
+    values = candidate.get("companion")
+    if not values:
+        return
+    check_companion_rooms(original, candidate)
+    mode = values.get("mode", "off")
+    if mode == "off":
+        return
+    before = original.get("companion") or {}
+    if values.get("sun_guard", True):
+        light = (candidate.get("daytime") or {}).get("lux_entity")
+        if not light:
+            raise ValueError("请在天气调温中选择阳台照度传感器或关闭陪伴供暖的日照保护")
+        if before.get("mode", "off") == "off" or not before.get("sun_guard", True):
+            _check_light(hass, light)
+    if mode == "smart":
+        if burner_confirmed_at(candidate) is None:
+            raise ValueError("智能陪伴需要在实体绑定中确认独立的采暖燃烧信号")
+        if not candidate.get(c.CONF_DHW_BURNER_STATE_ENTITY):
+            raise ValueError("智能陪伴需要在实体绑定中选择独立的生活热水燃烧信号")
+        if before.get("mode") != "smart" and form.burner_errors(hass, candidate, {}):
+            raise ValueError("请在实体绑定中检查采暖和生活热水燃烧信号")
 
 
 def apply_settings(hass: HomeAssistant, config: Settings, settings: Settings) -> Settings:
@@ -220,4 +289,16 @@ def apply_settings(hass: HomeAssistant, config: Settings, settings: Settings) ->
     entities = form.zone_entity_ids(result)
     if boiler in entities or len(set(entities)) != len(entities):
         raise ValueError("房间温控实体不能重复或与热源相同")
+    if "daytime" in settings:
+        daytime = merge_daytime(before["daytime"], settings["daytime"])
+        if daytime != before["daytime"]:
+            _check_daytime_sources(hass, before["daytime"], daytime)
+            result["daytime"] = {**(result.get("daytime") or {}), **daytime}
+    if form.needs_weather_slot(result):
+        raise ValueError("启用天气调温需要至少一个房间设置天气调温时段")
+    if "companion" in settings:
+        companion = merge_companion(before["companion"], settings["companion"])
+        if companion != before["companion"]:
+            result["companion"] = {**(result.get("companion") or {}), **companion}
+    check_companion(hass, config, result)
     return result

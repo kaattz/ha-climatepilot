@@ -80,6 +80,8 @@ from .const import (
     QUALITY_UNKNOWN,
     SOURCE_AUX_LOAD,
     SOURCE_COLD_ADJUSTMENT,
+    SOURCE_COMPANION,
+    SOURCE_DAYTIME,
     SOURCE_FALLBACK,
     SOURCE_FIXED_MODE,
     SOURCE_MANUAL,
@@ -101,6 +103,8 @@ SETPOINT_SOURCES: list[str] = [
     SOURCE_FIXED_MODE,
     SOURCE_SCHEDULE,
     SOURCE_COLD_ADJUSTMENT,
+    SOURCE_DAYTIME,
+    SOURCE_COMPANION,
     SOURCE_AUX_LOAD,
     SOURCE_FALLBACK,
 ]
@@ -938,6 +942,52 @@ class CurveCalibrationAdviceSensor(_SystemDiagnosticSensor):
 # ---------------------------------------------------------------------------
 
 
+_ROOM_COMPANION_REASONS = {
+    "本房间已在正常请求供暖",
+    "等待正常设定回读",
+    "等待有效的温控器回读",
+    "等待有效回读或采暖控制恢复",
+    "温控器步进不适合陪伴调温",
+    "已有温度修正生效",
+    "已达到陪伴温度上限",
+    "没有可用的陪伴调温档位",
+    "准备试调",
+    "准备第二档试调",
+    "等待临时设定回读",
+    "设定已确认",
+    "等待本房间请求供暖",
+    "本房间已请求供暖",
+    "本房间未发出供暖请求",
+    "本房间已停止请求供暖",
+    "手动调温优先",
+    "已到最长陪伴时间",
+    "陪伴设定已改变",
+    "临时设定回读超时",
+    "陪伴设定下发失败",
+    "等待核对",
+    "无法保存恢复信息",
+    "已暂停试调",
+    "等待安全恢复",
+    "等待可能的迟到回读",
+    "正在恢复正常设定",
+    "已恢复正常设定",
+    "恢复未获确认",
+    "请核对温控器设定",
+    "无法确认设定来源。请核对温控器",
+}
+
+
+def _public_companion(status: dict[str, Any]) -> dict[str, Any]:
+    """Keep raw signals and cross-room explanations out of shared state and history."""
+    detail = {key: status[key] for key in ("phase", "normal", "target") if key in status}
+    reason = status.get("reason", "")
+    if all(part in _ROOM_COMPANION_REASONS for part in reason.split(" · ")):
+        detail["reason"] = reason
+    elif detail.get("phase") == "blocked":
+        detail["reason"] = "陪伴条件未满足"
+    return detail
+
+
 class EffectiveSetpointSensor(ClimatePilotZoneEntity, SensorEntity):
     """The single arbitrated setpoint for a zone (design doc 4)."""
 
@@ -968,6 +1018,22 @@ class EffectiveSetpointSensor(ClimatePilotZoneEntity, SensorEntity):
             "actual_setpoint": self.zone.actual_setpoint,
             "feedback_quality": self.zone.feedback_quality,
         }
+        # Keep each preview on its own room. Do not publish raw readings,
+        # other rooms, or the administrator's entity bindings.
+        status = getattr(self.coordinator, "daytime_status", {})
+        room = status.get("zones", {}).get(self._zone_id)
+        if room and status.get("mode") in ("preview", "auto"):
+            forecast = ("slot", "end", "backup", "mean", "condition", "base")
+            public = (*forecast, "reason", "schedule", "target", "effective", "applied")
+            detail = {key: room[key] for key in public if key in room}
+            detail["mode"] = status["mode"]
+            for key in ("next", "tomorrow"):
+                if upcoming := room.get(key):
+                    detail[key] = {k: upcoming[k] for k in forecast if k in upcoming}
+            attributes["daytime"] = detail
+        companion = getattr(self.coordinator, "companion", None)
+        if companion and self._zone_id in companion.status:
+            attributes["companion"] = _public_companion(companion.status[self._zone_id])
         if decision is not None:
             attributes.update(
                 {

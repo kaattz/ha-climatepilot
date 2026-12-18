@@ -382,6 +382,8 @@ _KNOWN_ERROR_KEYS = {
     "invalid_feedback",
     "invalid_reminder_weather",
     "invalid_schedule",
+    "daytime_schedule_required",
+    "companion_conflict",
     "invalid_range",
     "invalid_delta_t_range",
     "unknown",

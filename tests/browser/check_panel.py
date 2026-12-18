@@ -382,6 +382,7 @@ def mount(page: Page) -> None:
                 const result = structuredClone(saved);
                 if (window.legacySettings) delete result.settings.heating_reminder_weather_entity;
                 if (window.previousDhw) result.settings.dhw_burner_state_entity = window.previousDhw;
+                if (window.strategyFixture) result.settings = structuredClone(window.strategyFixture);
                 return result;
             }
             if (req.type === "climatepilot/settings/save") {
@@ -1600,8 +1601,9 @@ def check_theme(page: Page, directory: Path | None) -> None:
     expect(page.locator(".settings label").first).to_have_css("color", "rgb(240, 243, 247)")
     expect(page.locator(".settings .hint").first).to_have_css("color", "rgb(186, 195, 206)")
     save_preview(page, directory, "theme-settings")
-    page.locator('[data-section="zones"]').click()
+    open_group(page, "zones")
     save_preview(page, directory, "rooms-dark")
+    page.locator("[data-format]").first.click()
     page.locator(".help-field:has(textarea) .field-help").first.hover()
     save_preview(page, directory, "rooms-help")
     page.locator('[data-section="weather"]').click()
@@ -1696,7 +1698,7 @@ def check_compact(page: Page, directory: Path | None) -> None:
     page.set_viewport_size({"width": 1080, "height": 720})
     page.locator("#settings").click()
     for group in ("bindings", "weather", "probes", "diagnostics", "energy", "zones"):
-        page.locator(f'[data-section="{group}"]').click()
+        open_group(page, group)
         if group == "zones":
             page.locator("#add-zone").click()
             page.locator("select[name=entity_id]").last.select_option("climate.study")
@@ -1735,6 +1737,15 @@ def check_compact(page: Page, directory: Path | None) -> None:
         page.locator("#show-hints").click()
 
 
+def open_group(page: Page, key: str) -> None:
+    if (
+        key in ("zones", "daytime", "companion", "weather")
+        and not page.locator(".strategy-tabs").count()
+    ):
+        page.locator("nav [data-strategy]").click()
+    page.locator(f'[data-section="{key}"]').click()
+
+
 def check_guidance(page: Page, directory: Path | None, name: str) -> None:
     """Exercise draft-only changes, including resets with unrelated edits."""
 
@@ -1742,7 +1753,7 @@ def check_guidance(page: Page, directory: Path | None, name: str) -> None:
         return page.locator(f'.settings [name="{key}"]').first
 
     def section(key):
-        page.locator(f'[data-section="{key}"]').click()
+        open_group(page, key)
         check_layout(page)
         expect(page.locator(".settings")).not_to_contain_text("undefined")
 
@@ -1890,6 +1901,7 @@ def check_guidance(page: Page, directory: Path | None, name: str) -> None:
         expect(field("slots")).to_have_value(schedule_text)
         expect(other).to_have_value(original)
         expect(field("mode")).to_have_value("comfort")
+    first.locator("[data-format]").click()
     field("slots").fill("07:00=21")
     expect(first.locator("[data-schedule][aria-pressed=true]")).to_have_count(0)
     expect(first.locator("strong")).to_have_text("客厅地暖")
@@ -1973,7 +1985,7 @@ def check_settings(page: Page, directory: Path | None, name: str) -> None:
     visible_fields = set()
 
     def section(key):
-        page.locator(f'button[data-section="{key}"]').click()
+        open_group(page, key)
         visible_fields.update(
             page.locator(".settings [name]").evaluate_all("nodes => nodes.map(n => n.name)")
         )
@@ -2046,6 +2058,7 @@ def check_settings(page: Page, directory: Path | None, name: str) -> None:
     slots = page.locator('textarea[name="slots"]')
     expect(slots).to_have_count(2)
     new_slots = "06:00=21 / 22:00=19"
+    page.locator("[data-format]").first.click()
     slots.first.fill(new_slots)
     page.locator("#add-zone").click()
     expect(slots).to_have_count(3)
@@ -2141,6 +2154,375 @@ def check_settings(page: Page, directory: Path | None, name: str) -> None:
     render(page, guest)
     expect(settings).to_be_hidden()
     expect(page.locator("#settings")).to_be_hidden()
+    page.evaluate("window.saveError = window.legacySettings = false")
+
+
+def strategy_fixture():
+    data = fixture()
+    states = data["states"]
+    states["sensor.light"] = state(9100, unit_of_measurement="lx", friendly_name="客厅阳台照度")
+    states["weather.hourly"]["attributes"]["friendly_name"] = "和风天气"
+    for key, target in (("living_room", 20.5), ("master_bedroom", 21)):
+        states[f"sensor.cp_{key}_zone_temperature"]["state"] = "20.6" if target < 21 else "20.2"
+        states[f"sensor.cp_{key}_effective_setpoint"]["state"] = "19"
+        states[f"sensor.cp_{key}_effective_setpoint"]["attributes"]["daytime"] = {
+            "mode": "preview",
+            "target": target,
+            "slot": "09:00",
+            "end": "17:00",
+            "backup": False,
+            "mean": 6,
+            "condition": "晴天",
+            "base": 21,
+            "schedule": 19,
+            "effective": 19,
+            "reason": "持续强光，室温正在上升" if target < 21 else "按预报调温",  # noqa: RUF001
+            "tomorrow": {
+                "slot": "09:00",
+                "end": "17:00",
+                "backup": True,
+                "mean": 10,
+                "condition": "阴雨",
+                "base": 21.5,
+            },
+        }
+    settings = settings_fixture()["settings"]
+    settings["daytime"] = {
+        "mode": "preview",
+        "preset": "balanced",
+        "matrix": None,
+        "weather_entity": "weather.hourly",
+        "backup_entity": "weather.daily",
+        "lux_entity": "sensor.light",
+        "protection": 20,
+        "weak_lux": 1500,
+        "strong_lux": 8000,
+        "weak_minutes": 45,
+        "strong_minutes": 30,
+        "early_restore": True,
+        "restore_time": "15:00",
+    }
+    for i, zone in enumerate(settings["zones"]):
+        zone["slots"] = zone["slots"].replace("09:00=19", "09:00=19@weather")
+        zone["sun_exposed"] = not i
+    return data, settings
+
+
+def check_strategy(page: Page, directory: Path | None, name: str) -> None:
+    """Exercise a previous backend that supports weather but not companion heating."""
+    data, settings = strategy_fixture()
+    page.evaluate("settings => { window.strategyFixture = settings }", settings)
+    render(page, data)
+    page.locator("#settings").click()
+    open_group(page, "zones")
+    expect(page.locator("[data-section=companion]")).to_have_count(0)
+    nav = page.locator(".settings nav")
+    expect(nav.locator("button")).to_have_count(5)
+    assert nav.bounding_box()["y"] < page.locator(".strategy-tabs").bounding_box()["y"]
+    expect(page.locator("[data-slot-kind]").nth(1)).to_have_value("weather")
+    expect(page.locator("[name=sun_exposed]").first).to_be_checked()
+    expect(page.locator("[data-slot-kind]")).to_have_count(8)
+    page.locator("[data-add-slot]").first.click()
+    expect(page.locator("[data-slot-time]").nth(2)).to_have_value("12:00")
+    page.locator("[data-slot-time]").nth(2).fill("09:00")
+    expect(page.locator("[data-slot-time]").nth(2)).to_have_js_property(
+        "validationMessage", "开始时间不能重复"
+    )
+    page.locator("[data-del-slot]").nth(2).click()
+    expect(page.locator("#save")).to_be_disabled()
+    save_preview(page, directory, f"schedule-{name}")
+    open_group(page, "daytime")
+    expect(page.locator(".day-banner")).to_contain_text("6°C")
+    expect(page.locator(".day-rooms")).to_contain_text("20.5°C")
+    expect(page.locator(".day-rooms")).to_contain_text("21.5°C")
+    expect(page.locator(".day-rooms")).to_contain_text("室温 20.6°C")
+    expect(page.locator(".day-readings")).to_contain_text("9100 lx")
+    expect(page.locator(".day-readings")).to_contain_text("备用预报 · 阴雨 · 均温 10°C")
+    expect(page.locator(".day-banner")).to_contain_text("主预报 · 晴天 · 均温 6°C")
+    expect(page.locator("[name=lux_entity] option")).to_have_count(2)
+    expect(page.locator("[name=weather_entity] option")).to_have_count(3)
+    expect(page.locator("[data-cell]")).to_have_count(0)
+    check_layout(page)
+    save_preview(page, directory, f"daytime-{name}")
+    data["themes"] = {"darkMode": True}
+    render(page, data)
+    page.locator(".day-grid summary").click()
+    page.locator("[name=early_restore]").uncheck()
+    expect(page.locator("[name=restore_time]")).to_be_disabled()
+    page.locator("[name=early_restore]").check()
+    expect(page.locator("[name=restore_time]")).to_be_enabled()
+    check_layout(page)
+    save_preview(page, directory, f"daytime-dark-{name}")
+    data["themes"] = {"darkMode": False}
+    render(page, data)
+    page.locator('[data-pref="comfort"]').click()
+    page.locator('[data-pref="custom"]').click()
+    expect(page.locator("[data-cell]")).to_have_count(15)
+    cell = page.locator('[data-cell="3,0"]')
+    expect(cell).to_have_value("21.5")
+    cell.fill("21")
+    page.locator('[data-pref="eco"]').click()
+    page.locator('[data-pref="custom"]').click()
+    expect(cell).to_have_value("21")
+    check_layout(page)
+    save_preview(page, directory, f"matrix-{name}")
+    confirm_click(page, "#reset-defaults", accept=True)
+    expect(page.locator('[data-pref="balanced"]')).to_have_attribute("aria-pressed", "true")
+    expect(page.locator("[name=weather_entity]")).to_have_value("weather.hourly")
+    for supply_mode in ("suggest", "apply"):
+        open_group(page, "weather")
+        page.locator("[name=weather_mode]").select_option(supply_mode)
+        for mode in ("off", "preview", "auto"):
+            open_group(page, "daytime")
+            selected = page.locator(f'[data-day-mode="{mode}"]')
+            selected.click()
+            open_group(page, "weather")
+            expect(page.locator("[name=weather_mode]")).to_have_value(supply_mode)
+            open_group(page, "daytime")
+            expect(selected).to_have_attribute("aria-pressed", "true")
+    open_group(page, "weather")
+    expect(page.locator("[name=weather_mode]")).to_have_value("apply")
+    expect(page.locator("[name=outdoor_stop]")).to_have_value("10")
+    open_group(page, "zones")
+    page.locator("[data-slot-kind]").nth(1).select_option("fixed")
+    page.locator("[data-slot-kind]").nth(2).select_option("weather")
+    page.locator("[data-slot-temp]").nth(2).fill("20")
+    confirm_click(page, "#save", accept=True)
+    expect(page.locator(".settings")).to_be_hidden()
+    saved = page.evaluate("settingsRequests.at(-1).settings")
+    assert saved["daytime"]["mode"] == "auto"
+    assert saved["zones"][0]["slots"] == "06:00=22 / 09:00=19 / 17:00=20@weather / 23:00=20"
+    assert saved["zones"][1] == settings["zones"][1]
+    for key, value in settings.items():
+        if key not in ("zones", "daytime"):
+            assert saved[key] == value
+
+
+def check_daytime_retry(page: Page) -> None:
+    """Retry independent edits, never activate a different room or slot without review."""
+    for change in ("rebind", "slots", "activation", "rename"):
+        data, settings = strategy_fixture()
+        page.evaluate("s => { window.strategyFixture = s }", settings)
+        render(page, data)
+        page.locator("#settings").click()
+        if change == "activation":
+            open_group(page, "zones")
+            page.locator("[data-slot-kind]").nth(2).select_option("weather")
+            settings["daytime"]["mode"] = "auto"
+        else:
+            open_group(page, "daytime")
+            page.locator("[data-day-mode=auto]").click()
+            zone = settings["zones"][0]
+            if change == "rebind":
+                zone["entity_id"] = "climate.study"
+            elif change == "slots":
+                zone["slots"] = zone["slots"].replace("09:00", "08:00")
+            else:
+                zone["name"] = "新名称"
+        page.evaluate("window.busy = true")
+        confirm_click(page, "#save", accept=True)
+        expect(page.locator(".settings .error")).to_contain_text("操作尚未结束")
+        page.evaluate("s => { window.busy = false; window.strategyFixture = s }", settings)
+        confirm_click(page, "#save", accept=True)
+        if change != "rename":
+            assert page.evaluate("settingsRequests.at(-1).type") == GET_SETTINGS
+            expect(page.locator(".settings .error")).to_contain_text("天气调温")
+            expect(page.locator(".settings .error")).to_contain_text("核对")
+            open_group(page, "zones")
+            expect(page.locator("[name=entity_id]").first).to_have_value(
+                settings["zones"][0]["entity_id"]
+            )
+            confirm_click(page, "#save", accept=True)
+        expect(page.locator(".settings")).to_be_hidden()
+        saved = page.evaluate("settingsRequests.at(-1).settings")
+        assert saved["daytime"]["mode"] == "auto"
+        assert saved["zones"][0]["entity_id"] == settings["zones"][0]["entity_id"]
+        assert saved["zones"][0]["name"] == settings["zones"][0]["name"]
+        if change == "activation":
+            assert "17:00=22@weather" in saved["zones"][0]["slots"]
+        else:
+            assert saved["zones"] == settings["zones"]
+
+
+def check_companion(page: Page, directory: Path | None, name: str) -> None:
+    """Verify the single editor, draft-only schematic and real feedback separately."""
+    data, settings = strategy_fixture()
+    data["states"]["sensor.cp_living_room_effective_setpoint"]["attributes"]["companion"] = {
+        "phase": "waiting",
+        "reason": "等待温控器请求",
+        "normal": 19,
+        "target": 19.5,
+    }
+    settings["zones"].append(
+        dict(settings["zones"][1], zone_id="guest", entity_id="climate.guest", name="次卧地暖")
+    )
+    settings["zones"][0]["aux_load"] = True
+    settings["burner_confirmed"] = True
+    settings["dhw_burner_state_entity"] = "sensor.rinnai_hot_water_burning_state"
+    settings["companion"] = {
+        "mode": "off",
+        "zone_id": None,
+        "trigger_ids": [],
+        "cap": 22,
+        "window_minutes": 60,
+        "burn_minutes": 8,
+        "max_minutes": 60,
+        "cooldown_minutes": 30,
+        "sun_guard": True,
+    }
+    page.evaluate("settings => { window.strategyFixture = settings }", settings)
+    report = advisor_fixture(data)
+    report["rooms"]["living_room"].update(target=19.5, request=False)
+    render(page, data, report)
+    detail = page.locator('[data-detail="room-living_room"]')
+    expect(detail).to_contain_text("等待温控器请求")
+    expect(detail).to_contain_text("临时目标 19.5°C")
+    expect(detail).to_contain_text("设定回读 19.5°C · 暂无请求")
+    page.locator("#settings").click()
+    open_group(page, "companion")
+    expect(page.locator(".settings .strategy-tabs button")).to_have_text(
+        ["房间与日程", "天气调温", "陪伴供暖", "锅炉供水"]
+    )
+    expect(page.locator(".settings > .card")).to_have_count(1)
+    expect(page.locator(".settings #save")).to_have_count(1)
+    expect(page.locator(".settings")).not_to_contain_text("等待温控器请求")
+    expect(page.locator("[data-companion-mode=off]")).to_have_attribute("aria-pressed", "true")
+    zone = page.locator("select[name=zone_id]")
+    cap = page.locator("input[name=cap]")
+    extra = page.locator(".companion-fields details")
+    example = page.locator(".companion-preview")
+    expect(zone).to_have_value("")
+    expect(extra).not_to_have_attribute("open", "")
+    zone.select_option("living_room")
+    expect(example).not_to_contain_text("陪伴供暖")
+    page.locator("[data-companion-mode=smart]").press("Enter")
+    expect(example).to_contain_text("低负荷")
+    expect(example).to_contain_text("次卧停止请求后")
+    expect(example.locator("svg")).to_contain_text("陪伴供暖")
+    expect(page.locator("[name=trigger_ids]:checked")).to_have_count(2)
+    if page.locator("#show-hints").get_attribute("aria-checked") == "false":
+        page.locator("#show-hints").click()
+    check_layout(page)
+    save_preview(page, directory, f"companion-{name}")
+    page.get_by_role("button", name="提高陪伴温度上限").click()
+    expect(cap).to_have_value("22.5")
+    extra.locator("summary").click()
+    expect(extra).to_contain_text("客厅阳台照度")
+    page.locator("[name=trigger_ids][value=guest]").uncheck()
+    expect(example).to_contain_text("主卧停止请求后")
+    page.locator("[name=window_minutes]").fill("90")
+    data["themes"] = {"darkMode": True}
+    render(page, data)
+    expect(page.locator("[name=window_minutes]")).to_have_value("90")
+    check_layout(page)
+    save_preview(page, directory, f"companion-dark-{name}")
+    page.locator("[name=window_minutes]").fill("16")
+    page.locator("#save").click()
+    expect(page.locator("[name=window_minutes]")).to_have_js_property(
+        "validationMessage", "判断窗口必须大于单次燃烧阈值的两倍"
+    )
+    page.locator("[name=window_minutes]").fill("90")
+    page.locator("[data-companion-mode=sync]").click()
+    expect(example).not_to_contain_text("低负荷")
+    expect(page.locator("[name=window_minutes]")).not_to_be_visible()
+    page.locator("[data-companion-mode=smart]").click()
+    expect(page.locator("[name=window_minutes]")).to_have_value("90")
+    confirm_click(page, "#reset-defaults", accept=True)
+    expect(zone).to_have_value("living_room")
+    expect(page.locator("[name=trigger_ids]:checked")).to_have_count(1)
+    expect(page.locator("[name=window_minutes]")).to_have_value("60")
+    expect(cap).to_have_value("22.0")
+    open_group(page, "daytime")
+    page.locator("[data-pref=comfort]").click()
+    page.locator("[name=lux_entity]").select_option("")
+    open_group(page, "companion")
+    expect(page.locator("[data-companion-mode=smart]")).to_have_attribute("aria-pressed", "true")
+    page.locator("#save").click()
+    expect(page.locator(".settings .error")).to_contain_text("阳台光照")
+    open_group(page, "daytime")
+    page.locator("[name=lux_entity]").select_option("sensor.light")
+    open_group(page, "companion")
+    page.evaluate("() => { window.saveError = true }")
+    message = confirm_click(page, "#save", accept=True)
+    assert "天气调温" in message and "陪伴供暖" in message and "辅助" in message
+    expect(page.locator(".settings .error")).to_be_visible()
+    expect(zone).to_have_value("living_room")
+    page.evaluate("() => { window.saveError = false }")
+    confirm_click(page, "#save", accept=True)
+    expect(page.locator(".settings")).to_be_hidden()
+    saved = page.evaluate("settingsRequests.at(-1).settings")
+    assert saved["companion"] == {
+        **settings["companion"],
+        "mode": "smart",
+        "zone_id": "living_room",
+        "trigger_ids": ["master_bedroom"],
+    }
+    assert saved["daytime"] == {**settings["daytime"], "preset": "comfort"}
+    for key, value in settings.items():
+        if key not in ("companion", "daytime"):
+            assert saved[key] == value
+    data["themes"] = {"darkMode": False}
+    render(page, data)
+    page.evaluate("() => { window.strategyFixture = null }")
+    page.locator("#settings").click()
+    open_group(page, "zones")
+    page.locator(".room-editor details").first.locator("summary").click()
+    page.locator("[name=name]").first.fill("南向落地窗客厅 <b>联动</b> 长名称")
+    open_group(page, "companion")
+    expect(example).to_contain_text("<b>联动</b>")
+    expect(example.locator("b").filter(has_text="联动")).to_have_count(0)
+    check_layout(page)
+    open_group(page, "zones")
+    for _ in range(2):
+        page.locator(".room-editor details").last.locator("summary").click()
+        page.locator(".remove-zone").last.click()
+    open_group(page, "companion")
+    expect(example).to_contain_text("至少")
+    confirm_click(page, "#cancel", accept=True)
+    expect(page.locator(".settings")).to_be_hidden()
+
+    # A server-side thermostat replacement must not inherit a stale activation.
+    page.locator("#settings").click()
+    open_group(page, "companion")
+    page.locator("[data-companion-mode=sync]").click()
+    page.evaluate("window.busy = true")
+    confirm_click(page, "#save", accept=True)
+    expect(page.locator(".settings .error")).to_contain_text("操作尚未结束")
+    settings["zones"][0]["entity_id"] = "climate.study"
+    settings["companion"] = saved["companion"]
+    page.evaluate("s => { window.busy = false; window.strategyFixture = s }", settings)
+    confirm_click(page, "#save", accept=True)
+    expect(page.locator(".settings .error")).to_contain_text("冲突")
+    assert page.evaluate("settingsRequests.at(-1).type") == GET_SETTINGS
+    expect(page.locator("[data-companion-mode=smart]")).to_have_attribute("aria-pressed", "true")
+    page.locator("#cancel").click()
+    expect(page.locator(".settings")).to_be_hidden()
+    page.evaluate("() => { window.strategyFixture = null }")
+    for mode in ("sync", "off"):
+        page.locator("#settings").click()
+        open_group(page, "companion")
+        page.locator(f"[data-companion-mode={mode}]").click()
+        confirm_click(page, "#save", accept=True)
+        expect(page.locator(".settings")).to_be_hidden()
+        expect(page.locator(".overview")).to_be_visible()
+        submitted = page.evaluate("settingsRequests.at(-1).settings")
+        assert submitted["companion"] == {**saved["companion"], "mode": mode}
+        assert submitted["daytime"] == saved["daytime"]
+    # A user change clears both the editor and the no-longer-authorised room.
+    page.locator("#settings").click()
+    open_group(page, "companion")
+    expect(page.locator("[data-companion-mode=off]")).to_have_attribute("aria-pressed", "true")
+    count = page.evaluate("settingsRequests.length")
+    guest = {**data, "user": {"id": "guest", "is_admin": False}}
+    restricted = advisor_fixture(guest)
+    del restricted["rooms"]["living_room"]
+    render(page, guest, restricted)
+    expect(page.locator("#settings")).to_be_hidden()
+    expect(page.locator(".companion-fields")).to_have_count(0)
+    expect(page.locator('[data-detail="room-master_bedroom"]')).to_have_count(1)
+    expect(detail).to_have_count(0)
+    expect(page.locator("main:not(.settings)")).not_to_contain_text("等待温控器请求")
+    assert page.evaluate("settingsRequests.length") == count
 
 
 def save_preview(page: Page, directory: Path | None, name: str) -> None:
@@ -2177,6 +2559,9 @@ def main() -> None:
             page.evaluate("() => { window.historyError = false }")
             check_settings(page, args.preview_dir, name)
             check_heating_switches(page, args.preview_dir, name)
+            check_strategy(page, args.preview_dir, name)
+            check_daytime_retry(page)
+            check_companion(page, args.preview_dir, name)
             assert not errors, errors
             page.close()
             print(f"OK: {name} ({width}x{height})")

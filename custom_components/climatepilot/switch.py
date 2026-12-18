@@ -115,6 +115,12 @@ class AuxiliaryLoadSwitch(ClimatePilotZoneEntity, SwitchEntity):
         zone = self.zone
         delta = zone.auto_adjustments.get("aux_load")
         return {
+            **(
+                {"suspended_by": "companion"}
+                if getattr(self.coordinator, "companion", None)
+                and self.coordinator.companion.enabled
+                else {}
+            ),
             "cap": zone.aux_load_cap,
             "applied": delta is not None,
             "applied_delta": delta,

@@ -22,12 +22,14 @@ class ScheduleSlot:
 
     ``at`` is a local wall-clock time. ``days`` holds weekday numbers as used by
     :meth:`datetime.datetime.weekday` (Monday=0). An empty tuple means "every
-    day". ``setpoint`` is the base target in degrees Celsius.
+    day". ``setpoint`` is the base target in degrees Celsius and the minimum
+    when ``weather`` requests a forecast-adjusted target.
     """
 
     at: time
     setpoint: float
     days: tuple[int, ...] = ()
+    weather: bool = False
 
     def applies_to(self, weekday: int) -> bool:
         """Return True when this slot is active on ``weekday``."""
@@ -38,6 +40,7 @@ class ScheduleSlot:
             "at": self.at.strftime("%H:%M:%S"),
             "setpoint": self.setpoint,
             "days": list(self.days),
+            **({"weather": True} if self.weather else {}),
         }
 
     @classmethod
@@ -50,6 +53,7 @@ class ScheduleSlot:
             at=time(parts[0], parts[1], parts[2]),
             setpoint=float(data["setpoint"]),
             days=tuple(int(d) for d in data.get("days", ())),
+            weather=data.get("weather") is True,
         )
 
 
@@ -369,11 +373,10 @@ class ZoneState:
     current_temperature: float | None = None
     manual_override: ManualOverride | None = None
     pending_command: PendingCommand | None = None
-    #: The most recently issued command, kept after its confirmation window
-    #: closes. A readback matching it is still *our* echo, never a user
-    #: action - without this, a slow KNX readback of a value we sent would be
-    #: frozen as a manual override (design doc 4.4.2 / 4.4.6).
+    #: Retained for bounded late readback checks after the pending window.
     last_command: PendingCommand | None = None
+    #: One outstanding step can be overtaken by a restore or a manual write.
+    trial_command: PendingCommand | None = None
     last_confirmed_write: ConfirmedWrite | None = None
     last_external_change: datetime | None = None
     last_write_at: datetime | None = None
@@ -404,6 +407,11 @@ class ZoneState:
     # Runtime options, independent of any currently active manual override.
     override_policy: str = "next_schedule"
     override_minutes: int | None = None
+
+    @property
+    def control_stamp(self) -> tuple[str, ManualOverride | None, datetime | None]:
+        """User actions that can invalidate a computed plan without a HA state update."""
+        return self.mode, self.manual_override, self.last_external_change
 
     def refresh_limits(self) -> None:
         """Recompute the effective P0 window.
@@ -455,6 +463,7 @@ class ZoneState:
             else None,
             "pending_command": self.pending_command.to_dict() if self.pending_command else None,
             "last_command": self.last_command.to_dict() if self.last_command else None,
+            "trial_command": self.trial_command.to_dict() if self.trial_command else None,
             "last_external_change": self.last_external_change.isoformat()
             if self.last_external_change
             else None,
