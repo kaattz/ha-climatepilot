@@ -337,7 +337,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Heating switches can resync rooms after an immediate mode echo.
         # Writes must use the same read that fed arbitration, including that resync.
         self._room_reads: dict[str, ClimateSnapshot] = {}
-        # A manual change and the old command's echo can arrive in one debounce.
+        # A manual change can share a refresh with the first target or a write echo.
         self._setpoint_events: dict[str, deque[State]] = {}
         self._loaded = False
         self._supply_dirty = False
@@ -962,10 +962,16 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             old = event.data.get("old_state")
             if (
                 state is not None
-                and old is not None
-                and state.attributes.get("temperature") != old.attributes.get("temperature")
+                and state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
+                and state.attributes.get("temperature") is not None
+                and (
+                    old is None
+                    or old.state in (STATE_UNAVAILABLE, STATE_UNKNOWN)
+                    or state.attributes.get("temperature") != old.attributes.get("temperature")
+                )
                 and any(
-                    z.entity_id == entity and (z.last_command or z.trial_command)
+                    z.entity_id == entity
+                    and (z.actual_setpoint is None or z.last_command or z.trial_command)
                     for z in self.zones.values()
                 )
             ):
@@ -1195,11 +1201,14 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._room_reads[zone.zone_id] = snapshot
             if snapshot.exists:
                 self._apply_capabilities(zone, snapshot)
+            # Drain both the baseline and a following change, even if the
+            # thermostat has gone offline by the time we read its live state.
+            awaiting_target = zone.actual_setpoint is None
             for change in events.get(zone.entity_id, ()):
                 command = zone.last_command or zone.trial_command
                 if (
-                    not command
-                    or change.last_updated < command.issued_at
+                    (command is None and not awaiting_target)
+                    or (command is not None and change.last_updated < command.issued_at)
                     or change.last_updated > now
                 ):
                     continue
@@ -2374,6 +2383,10 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # restart recomputes the remaining time instead of extending it.
                 if restored.is_active(self._now()):
                     zone.manual_override = restored
+                    # The constructor saw a live snapshot, not a previous
+                    # reading. Compare it with the restored target in sync,
+                    # just as we do when KNX reports after startup.
+                    zone.actual_setpoint = None
                     self._previous_overrides[zone_id] = restored.value
             confirmed = payload.get("last_confirmed_write")
             if confirmed:

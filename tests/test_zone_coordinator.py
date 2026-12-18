@@ -101,6 +101,52 @@ def coordinator() -> ZoneCoordinator:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("mode", ["auto", "comfort", "away"])
+def test_first_read_preserves_mode_but_reconnect_detects_a_change(coordinator, mode):
+    zone = make_zone(mode=mode)
+    coordinator.sync_from_device(zone, snapshot(None), T0)
+    first = coordinator.sync_from_device(zone, snapshot(20), T0 + timedelta(minutes=5))
+    assert first.kind == SYNC_UNCHANGED
+    assert zone.actual_setpoint == 20 and zone.mode == mode
+    assert zone.manual_override is None and zone.last_external_change is None
+    coordinator.sync_from_device(
+        zone, snapshot(None, state="unavailable"), T0 + timedelta(minutes=6)
+    )
+    changed = coordinator.sync_from_device(zone, snapshot(21), T0 + timedelta(minutes=7))
+    assert changed.kind == SYNC_EXTERNAL
+    assert zone.manual_override.value == 21
+
+
+def test_first_read_preserves_restored_override_deadline(coordinator):
+    zone = make_zone()
+    saved = coordinator.arbiter.note_external_change(
+        zone, 21, T0, policy="fixed_duration", duration=timedelta(minutes=30)
+    )
+    outcome = coordinator.sync_from_device(zone, snapshot(21), T0 + timedelta(minutes=10))
+    assert outcome.kind == SYNC_UNCHANGED
+    assert zone.manual_override is saved and zone.manual_override.until == T0 + timedelta(
+        minutes=30
+    )
+
+
+def test_first_read_different_from_restored_manual_target_is_external(coordinator):
+    zone = make_zone()
+    coordinator.arbiter.note_external_change(zone, 21, T0)
+    outcome = coordinator.sync_from_device(zone, snapshot(22), T0 + timedelta(minutes=1))
+    assert outcome.kind == SYNC_EXTERNAL
+    assert zone.manual_override.value == 22
+
+
+@pytest.mark.parametrize("value,kind", [(23, SYNC_ECHO), (21, SYNC_EXTERNAL)])
+def test_first_read_resolves_outstanding_write(coordinator, value, kind):
+    zone = make_zone()
+    plan = coordinator.plan_write(zone, decision(zone, 23), T0, enabled=True)
+    coordinator.note_write_issued(zone, plan, T0, "req-1")
+    outcome = coordinator.sync_from_device(zone, snapshot(value), T0 + timedelta(seconds=2))
+    assert outcome.kind == kind
+    assert zone.pending_command is None and zone.actual_setpoint == value
+
+
 def test_own_write_echo_is_not_a_manual_change(coordinator):
     zone = make_zone(actual_setpoint=20.0)
     plan = coordinator.plan_write(zone, decision(zone, 23.0), T0, enabled=True)

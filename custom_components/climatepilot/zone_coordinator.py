@@ -7,7 +7,8 @@ guessing:
    KNX panels have no Home Assistant user identity, so ``context.user_id`` is
    only a weak hint (design doc 4.4). The reliable signal is the pending-command
    transaction: a readback that matches a write we issued inside its confirmation
-   window is our own echo, anything else is an external change.
+   window is our own echo. Without an earlier target, an ordinary first
+   reading only establishes the comparison value.
 2. **Should this setpoint be written right now?** Writes are throttled per zone,
    retried with bounded backoff, and suppressed while the device is unreachable.
 
@@ -239,6 +240,15 @@ class ZoneCoordinator:
         # the user's current target nor a pending restore or corrective write.
         if matches_trial and not user_setpoint:
             return SyncOutcome(SYNC_ECHO, zone.zone_id, value, (REASON_LATE_ECHO,))
+
+        # KNX can publish its first target long after the entity appears. Treat
+        # it like a target available at setup, unless we have a change to resolve.
+        if previous is None:
+            manual = zone.manual_override
+            if manual and manual.is_active(now):
+                previous = manual.value
+            elif not user_setpoint and command is None and trial is None:
+                return SyncOutcome(kind=SYNC_UNCHANGED, zone_id=zone.zone_id, value=value)
 
         if (
             previous is not None

@@ -227,6 +227,8 @@ class ClimateAdapter:
             # engines must treat demand as unproven rather than absent.
             feedback_quality = FEEDBACK_UNCERTAIN
 
+        # An unavailable entity can retain attributes from before HA restarted.
+        setpoint = snapshot.temperature if usable else None
         zone = ZoneState(
             zone_id=zone_id,
             entity_id=entity_id,
@@ -234,9 +236,9 @@ class ClimateAdapter:
             mode=self._zone_mode(config.get(CONF_ZONE_MODE)),
             # A snapshot only reports a confirmed value; an unread or
             # non-numeric setpoint stays ``None`` instead of being guessed.
-            base_setpoint=snapshot.temperature if snapshot.temperature is not None else 20.0,
+            base_setpoint=setpoint if setpoint is not None else 20.0,
             effective_setpoint=None,
-            actual_setpoint=snapshot.temperature,
+            actual_setpoint=setpoint,
             current_temperature=snapshot.current_temperature,
             feedback_quality=feedback_quality,
             hvac_action=snapshot.hvac_action,

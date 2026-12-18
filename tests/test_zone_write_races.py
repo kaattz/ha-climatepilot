@@ -12,9 +12,107 @@ from test_coordinator_daytime import forecasts as forecasts
 from test_coordinator_smoke import BURNER, LIVING, MASTER, pin_clock, run_cycle
 from test_coordinator_smoke import hass as hass
 
+from custom_components.climatepilot.coordinator import ClimatePilotCoordinator
+
 
 def at(seconds):
     return NOW + timedelta(seconds=seconds)
+
+
+@pytest.mark.parametrize("first", ["off", "heat", "unavailable", "unknown", "ready"])
+async def test_restart_late_knx_target_keeps_weather_automatic(hass, forecasts, first):
+    """HA may load the integration before KNX has a usable setpoint."""
+    original = system(hass)
+    saved = original._state_payload()
+    if first == "ready":
+        reading(hass, LIVING, temperature=20)
+    else:
+        stale = 24 if first in ("unavailable", "unknown") else None
+        reading(hass, LIVING, state=first, temperature=stale)
+    co = ClimatePilotCoordinator(hass, original.entry)
+    co.store.async_load = AsyncMock(return_value=saved)
+    co.async_request_refresh = AsyncMock()
+    co._started_at = NOW
+    pin_clock(co, NOW)
+    await co._async_update_data()
+    zone = co.zones[ROOM]
+    if first != "ready":
+        assert zone.actual_setpoint is None
+        reading(hass, LIVING, at(10), state="off", temperature=None)
+        await run_cycle(co, at(10))
+        reading(hass, LIVING, at(40), state=first if first == "off" else "heat", temperature=20)
+        await run_cycle(co, at(40))
+    reading(hass, LIVING, at(41), temperature=20)
+    await run_cycle(co, at(41))
+    assert zone.actual_setpoint == 20
+    assert zone.mode == "auto" and zone.manual_override is None
+    assert zone.last_external_change is None
+    assert not room_writes(hass)
+    await run_cycle(co, at(121))
+    await hass.async_block_till_done()
+    await run_cycle(co, at(123))
+    assert co.setpoint_source(ROOM) == "daytime"
+    assert room_writes(hass) == [21]
+
+
+@pytest.mark.parametrize("ready", [False, True])
+@pytest.mark.parametrize("target", [21, 22])
+async def test_restart_compares_restored_override_with_first_live_target(hass, ready, target):
+    original = system(hass, "off")
+    saved = original.arbiter.note_external_change(
+        original.zones[ROOM], 21, at(-60), policy="fixed_duration", duration=timedelta(minutes=30)
+    )
+    reading(hass, LIVING, temperature=target if ready else None)
+    co = ClimatePilotCoordinator(hass, original.entry)
+    co.store.async_load = AsyncMock(return_value=original._state_payload())
+    co._started_at = NOW
+    pin_clock(co, NOW)
+    await co._async_update_data()
+    reading(hass, LIVING, at(40), temperature=target)
+    await run_cycle(co, at(40))
+    zone = co.zones[ROOM]
+    assert zone.actual_setpoint == zone.manual_override.value == zone.effective_setpoint == target
+    if target == saved.value:
+        assert zone.manual_override.until == saved.until
+    assert not room_writes(hass)
+
+
+@pytest.mark.parametrize("change", ["none", "knx", "user", "knx_then_offline"])
+async def test_first_target_and_manual_change_in_one_refresh(hass, change):
+    original = system(hass, "off")
+    reading(hass, LIVING, state="off", temperature=None)
+    co = ClimatePilotCoordinator(hass, original.entry)
+    co._started_at = NOW
+    co.async_request_refresh = AsyncMock()
+    stop = async_track_state_change_event(hass, [LIVING], co._handle_state_event)
+    try:
+        if change == "user":
+            hass.states.async_set(
+                LIVING,
+                "heat",
+                {"temperature": 22},
+                context=Context(user_id="resident"),
+                timestamp=at(40).timestamp(),
+            )
+        else:
+            reading(hass, LIVING, at(40), temperature=20)
+            if change in ("knx", "knx_then_offline"):
+                reading(hass, LIVING, at(41), temperature=22)
+        if change == "knx_then_offline":
+            reading(hass, LIVING, at(42), state="unavailable", temperature=None)
+        else:
+            reading(hass, LIVING, at(42), hvac_action="heating")
+        await hass.async_block_till_done()
+        await run_cycle(co, at(43))
+        zone = co.zones[ROOM]
+        if change == "none":
+            assert zone.manual_override is None and zone.mode == "auto"
+        else:
+            assert co.setpoint_source(ROOM) == "manual"
+            assert zone.manual_override.value == 22
+        assert not room_writes(hass)
+    finally:
+        stop()
 
 
 @pytest.mark.parametrize("change", ["setpoint", "off", "system", "away", "unchanged"])
