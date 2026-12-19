@@ -170,6 +170,7 @@ from .zone_coordinator import ZoneCoordinator, zone_request
 
 _LOGGER = logging.getLogger(__name__)
 RESTART_WINDOW = 120  # seconds, independent of a longer configured startup grace
+_WAITING_KNX_TARGET = "等待温控器首次设定回读"
 
 #: Debounce for the event-driven path (design doc 2: 15-minute polling replaced
 #: by events plus a period consistency check).
@@ -647,7 +648,8 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def zone_summary(self, zone_id: str) -> str:
         zone = self.zones[zone_id]
         if zone_id in self._daytime_hold:
-            return self.daytime_status["zones"][zone_id]["reason"]
+            report = self.daytime_status.get("zones", {}).get(zone_id)
+            return report["reason"] if report else _WAITING_KNX_TARGET
         return explain_zone(
             zone, self.zone_decisions.get(zone_id), demanding=self._zone_demands_heat(zone)
         )
@@ -1438,13 +1440,14 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "hold": bool(skip or report["waiting"]),
         }
 
-    def _hold_daytime_target(self, zone: ZoneState, report: dict[str, Any]) -> None:
+    def _hold_room_target(self, zone: ZoneState, report: dict[str, Any] | None) -> None:
         """Withdraw a decision before this cycle's comfort and feedback calculations."""
         self._daytime_hold.add(zone.zone_id)
         self.zone_decisions.pop(zone.zone_id, None)
-        zone.effective_setpoint = zone.actual_setpoint if report["waiting"] else None
+        zone.effective_setpoint = zone.actual_setpoint if report and report["waiting"] else None
         zone.reason_codes = ()
-        report.update(hold=True, applied=False, effective=zone.effective_setpoint)
+        if report is not None:
+            report.update(hold=True, applied=False, effective=zone.effective_setpoint)
 
     def _async_arbitrate_zones(self, now: datetime) -> None:
         cold_delta = self._cold_adjustment_delta(now)
@@ -1481,6 +1484,19 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             base_decision = self.arbiter.arbitrate(zone, now, schedule=schedule)
             zone.base_setpoint = base_decision.effective
             report = self._daytime_room(zone, schedule, now) if self.daytime else None
+            # A reload must not turn missing KNX feedback into a blind schedule
+            # write or an unconfirmed temperature error for the boiler.
+            if (
+                zone.hvac_mode == HVAC_MODE_HEAT
+                and zone.actual_setpoint is None
+                and knx_target_binding(self.hass, zone.entity_id)
+            ):
+                self._release_auxiliary(zone)
+                self._hold_room_target(zone, report)
+                if report is not None:
+                    report.update(reason=_WAITING_KNX_TARGET, target=None, requested=None)
+                    reports[zone_id] = report
+                continue
             use_weather = (
                 automatic
                 and report is not None
@@ -1495,7 +1511,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 aux_delta = self._aux_delta(zone, now, base_decision.effective)
             # Neither a pending forecast nor a stale reading authorizes a setback.
             if use_weather and report["hold"]:
-                self._hold_daytime_target(zone, report)
+                self._hold_room_target(zone, report)
                 reports[zone_id] = report
                 continue
 
@@ -1589,13 +1605,6 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         controls = {key: zone.control_stamp for key, zone in self.zones.items()}
         for zone_id, zone in self.zones.items():
-            # A fixed schedule must not write a target to obtain the missing first echo.
-            if (
-                self._ha_startup
-                and zone.actual_setpoint is None
-                and knx_target_binding(self.hass, zone.entity_id)
-            ):
-                continue
             if (
                 zone_id in self._heating.closing
                 or zone_id in self._daytime_hold
@@ -1633,7 +1642,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 is None
             ):
                 report.update(target=None, requested=None, reason="室温读数失效 · 等待重新计算")
-                self._hold_daytime_target(zone, report)
+                self._hold_room_target(zone, report)
                 self._zone_retry_deadlines.append(now + timedelta(seconds=1))
                 continue
             if not self.companion.allow_restore(zone, now):

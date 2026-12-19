@@ -61,7 +61,7 @@ KNX 面板 / HA 手动操作 / 自动日程 / 外部条件
            基础目标 / 修正 / 手动覆盖
                        │
                        ▼
-           [KNX climate 实体适配器]   ← 只读写 climate 实体，不直接驱动阀门
+           [KNX climate 实体适配器]   ← 通过 climate 实体调温，启动缺值时用 knx.read 补读
                        │
              KNX 本地调节执行器
                        │
@@ -82,7 +82,7 @@ KNX 面板 / HA 手动操作 / 自动日程 / 外部条件
 
 | 原则 | 含义 |
 |---|---|
-| **KNX 本地闭环不被取代** | 房间温控器继续驱动本地执行器；集成只读写 KNX 已暴露的 `climate` 实体 |
+| **保留 KNX 本地闭环** | 房间温控器继续驱动本地执行器。集成通过 `climate` 实体调温，启动补读只调用 `knx.read` |
 | **用户意图优先** | 面板或 HA 的手动设定不会被定期巡检覆盖 |
 | **一个房间一个有效目标** | 内部唯一仲裁结果，避免多渠道并发写同一实体 |
 | **监测与控制解耦** | 缺少回水探头也能工作；传感器失效不触发激进控制 |
@@ -350,6 +350,7 @@ cp -r /tmp/climatepilot/custom_components/climatepilot /config/custom_components
 | 场景 | 行为 |
 |---|---|
 | HA 重启 | 加载持久化状态，进入恢复宽限期，读取真实 KNX 值，不立即覆盖 |
+| KNX 温控器首次设定缺失 | 对能识别设定状态地址、正在采暖的 KNX YAML 温控器，HA 启动完成后约 15、45、90 秒各尝试读取一次。恢复后停止，超时仍缺值时保留待确认。保存设置不会重启补读，缺值期间仍暂停该房间的自动设温 |
 | KNX 实体暂时 unavailable | 冻结该房间写入并标记不确定；**不把未知当成 0 个需求** |
 | 室外传感器失联 | 维持最近确认的安全水温目标，仅告警 |
 | 锅炉状态失联 | 停止新写入与重试风暴，进入受限状态并告警 |
@@ -395,6 +396,7 @@ custom_components/climatepilot/
 ├── probe_monitor.py         # 探头可用性与 85℃ 哨兵（纯引擎，V0.3）
 ├── delta_t_diagnostics.py   # ΔT / 冷凝 / 水力 / 校准建议（纯引擎，V0.3）
 ├── climate_adapter.py       # KNX/锅炉 climate 适配
+├── knx_startup.py           # 启动时补读 KNX 设定状态
 ├── store.py                 # 状态持久化与版本迁移
 ├── coordinator.py           # 唯一的 I/O 协调者
 ├── config_flow.py           # 配置向导

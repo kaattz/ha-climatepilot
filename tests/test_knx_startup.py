@@ -1,6 +1,7 @@
 """Regression tests for missing KNX target feedback on Home Assistant startup."""
 
 import asyncio
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -13,6 +14,7 @@ from homeassistant.util import dt as dt_util
 from test_coordinator_smoke import (
     LIVING,
     MASTER,
+    T0,
     calls_to,
     full_options,
     install_entities,
@@ -23,6 +25,7 @@ from test_coordinator_smoke import hass as hass
 
 from custom_components.climatepilot import knx_startup
 from custom_components.climatepilot.coordinator import ClimatePilotCoordinator
+from custom_components.climatepilot.sensor import EffectiveSetpointSensor
 
 
 def reading(hass, entity=LIVING, *, state="heat", temperature=None):
@@ -85,13 +88,51 @@ async def finish(co):
     await co.hass.async_block_till_done()
 
 
-async def test_missing_target_never_writes_schedule_to_get_feedback(hass, rooms):
+@pytest.mark.parametrize("core_state", [CoreState.not_running, CoreState.running])
+async def test_missing_target_never_writes_schedule_to_get_feedback(hass, rooms, core_state):
+    # Settings reload creates a fresh coordinator while HA is already running.
+    hass.set_state(core_state)
     co = coordinator(hass, grace=0)
     await run_cycle(co, dt_util.now())
     assert co.zones["living_room"].actual_setpoint is None
     assert calls_to(hass, "climate") == [
         ("set_temperature", {"entity_id": MASTER, "temperature": 22.0})
     ]
+    reading(hass, temperature=20)
+    await run_cycle(co, dt_util.now())
+    assert calls_to(hass, "climate")[-1] == (
+        "set_temperature",
+        {"entity_id": LIVING, "temperature": 22.0},
+    )
+
+
+async def test_missing_fixed_target_cannot_influence_comfort_or_boiler_feedback(hass, rooms):
+    options = full_options(
+        control_mode="coordinate",
+        startup_grace=0,
+        verify_set_hvac_mode_heating_only=True,
+        verify_set_temperature_is_supply=True,
+        verify_min_flow_hydraulics=True,
+        weather_feedback_enabled=True,
+    )
+    options["zones"] = options["zones"][:1]
+    attrs = dict(hass.states.get(LIVING).attributes)
+    hass.states.async_set(LIVING, "heat", {**attrs, "current_temperature": 18})
+    co = ClimatePilotCoordinator(hass, make_entry(options))
+    co._started_at = T0
+    co._now = lambda: T0
+    await run_cycle(co, T0)
+    burner = {"state_known": True, "burning": True, "kind": "heating"}
+    for minute in range(5, 71, 5):
+        now = T0 + timedelta(minutes=minute)
+        co._update_comfort(now)
+    assert co._zone_demands_heat(co.zones["living_room"])
+    assert co._feedback_window(now, burner) == (0, 0, "等待可用于微调的供暖请求")
+    assert co.comfort["living_room"].samples == 0
+    sensor = EffectiveSetpointSensor(co, "living_room")
+    assert sensor.native_value is None
+    assert "设定回读" in sensor.extra_state_attributes["summary"]
+    assert co.setpoint_source("living_room") is None
 
 
 async def test_startup_reads_only_status_then_accepts_real_target(hass, rooms, delays):
