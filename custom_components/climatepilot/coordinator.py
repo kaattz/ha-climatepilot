@@ -323,6 +323,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._knx_read_task: asyncio.Task[None] | None = None
         self._stop_intent: tuple[datetime, bool] | None = None
         self._restart_shutdown_at: datetime | None = None
+        self._restart_cancelled = False
         self._pending_room_loss = False
         # Rooms awaiting their first action, with the latest mode seen in this boot.
         self._restart_waiting: dict[str, str | None] = {}
@@ -938,14 +939,16 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "safe_mode"
         )
         self._stop_intent = self._now(), restart
-        if not restart:
-            self._restart_shutdown_at = None
+        if not restart and self._restart_shutdown_at is not None and not self._restart_cancelled:
+            # The healthy handoff may already be on disk and no refresh may follow.
+            self._restart_cancelled = True
+            self.hass.async_create_task(self._async_save_shutdown_state())
 
     def _normal_restart(self) -> bool:
         # HA clears is_stopping before CLOSE. Only this process's confirmed
         # STOP distinguishes the last queued refresh from a cold startup.
         if self._restart_shutdown_at is not None:
-            return not self.hass.is_running
+            return not self._restart_cancelled and not self.hass.is_running
         # A service call alone may fail configuration validation.
         if not self.hass.is_stopping:
             return False
@@ -980,6 +983,9 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Record only the restart before waiting for the lock. Each refresh
         # and save must still check ownership, pending stops and prior loss.
         self._restart_shutdown_at = self._now()
+        await self._async_save_shutdown_state()
+
+    async def _async_save_shutdown_state(self) -> None:
         async with self.cycle_lock:
             if self._loaded and not self._unloaded:
                 await self._async_save_state()
@@ -1198,9 +1204,10 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             raise UpdateFailed(str(err)) from err
 
         # A delayed echo can finish a stop long after the WS handler returned.
-        # Persist transitions before a reload can cancel a debounced save.
+        # Neither reload nor CLOSE can wait for a debounced save after a revoke.
         if (
             panel_command
+            or self._restart_shutdown_at is not None
             or (pending is not None and pending != self._heating.snapshot())
             or companion_before != self.companion.engine.dump()
         ):

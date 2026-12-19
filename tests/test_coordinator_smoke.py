@@ -1304,10 +1304,39 @@ async def test_restart_queued_refresh_rechecks_safety_at_close(hass, reason):
             assert co._state_payload()["restart_heat_at"] == RESTART_AT.timestamp()
             return
         assert _boiler_calls(hass) == [("set_hvac_mode", "off")]
-        assert "restart_heat_at" not in co._state_payload()
+        saved = co.store.async_save.await_args.args[0]
+        assert "restart_heat_at" not in saved
+        assert not saved["heat_source"]["heat_requested"]
     finally:
         co.async_shutdown_listeners()
         hass.exit_code = 0
+    restored = await _resume_heat(hass, saved)
+    assert not restored._restart_waiting and not restored.state_machine.heat_requested
+    assert _boiler_calls(hass) == [("set_hvac_mode", "off")]
+
+
+async def test_restart_explicit_stop_cancels_saved_marker_without_another_refresh(hass):
+    co = await _heating_before_shutdown(hass)
+    try:
+        hass.set_state(CoreState.stopping)
+        hass.exit_code = RESTART_EXIT_CODE
+        hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
+        await hass.async_block_till_done()
+        assert "restart_heat_at" in co.store.async_save.await_args.args[0]
+        hass.set_state(CoreState.final_write)
+        hass.bus.async_fire(EVENT_CALL_SERVICE, {"domain": "homeassistant", "service": "stop"})
+        await hass.async_block_till_done()
+        saved = co.store.async_save.await_args.args[0]
+        assert "restart_heat_at" not in saved
+        # No command was sent. Retain responsibility for revoking the live request.
+        assert saved["heat_source"]["heat_requested"] and not _boiler_calls(hass)
+    finally:
+        co.async_shutdown_listeners()
+        hass.set_state(CoreState.not_running)
+        hass.exit_code = 0
+    restored = await _resume_heat(hass, saved)
+    assert not restored._restart_waiting
+    assert _boiler_calls(hass) == [("set_hvac_mode", "off")]
 
 
 async def _resume_heat(hass, saved, *, knx_first=False, read_only=False, **options):
