@@ -170,6 +170,8 @@ def explain_zone(zone: ZoneState, decision: SetpointDecision | None, *, demandin
             text += f" + 辅助热负载 {aux:+.1f}℃"
         if delta or target != decision.base or aux:
             text += f" → {target:.1f}℃"
+    if c.REASON_PANEL_WRITEBACK in decision.reason_codes:
+        text += f"，温控器回写 {zone.actual_setpoint:.1f}℃，暂停重复下发"
     if zone.feedback_quality != c.FEEDBACK_VALID or zone.current_temperature is None:
         return text + "，反馈不可用"
     if demanding:

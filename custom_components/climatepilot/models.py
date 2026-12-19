@@ -201,6 +201,9 @@ class PendingCommand:
     #: rather than mistaken for a manual change - but it no longer blocks a
     #: retry.
     failed: bool = False
+    # Live two-frame acknowledgement only. Never restore it across a reload.
+    automatic_source: str | None = None
+    panel_target: float | None = None
 
     def matches(self, value: float, *, now: datetime | None = None) -> bool:
         """Return True when ``value`` can be the echo of this command."""

@@ -122,8 +122,10 @@ from .const import (
     REASON_DEGRADED,
     REASON_ENTITY_UNAVAILABLE,
     REASON_OBSERVE_MODE,
+    REASON_PANEL_WRITEBACK,
     REASON_RECOVERY_GRACE,
     SOURCE_DAYTIME,
+    SOURCE_SCHEDULE,
     STATE_UNAVAILABLE,
     STATE_UNKNOWN,
     WEATHER_MODE_APPLY,
@@ -1398,6 +1400,10 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Release next_schedule overrides exactly at a switch point.
             key = active_slot_key(schedule, now)
             previous_key = self._zone_slot_keys.get(zone_id)
+            command = zone.last_command
+            if command and key != previous_key:
+                command.automatic_source = None
+                command.panel_target = None
             if (
                 previous_key is not None
                 and key != previous_key
@@ -1450,6 +1456,12 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 ),
                 aux_delta=aux_delta,
             )
+            if self.zone_coordinator.panel_writeback_applies(zone, decision):
+                decision = replace(
+                    decision, reason_codes=(*decision.reason_codes, REASON_PANEL_WRITEBACK)
+                )
+                if report is not None:
+                    report["reason"] = f"温控器回写 {zone.actual_setpoint:.1f}℃ · 暂停重复下发"
             zone.effective_setpoint = decision.effective
             zone.reason_codes = decision.reason_codes
             self.zone_decisions[zone_id] = decision
@@ -1557,8 +1569,11 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 zone.last_write_at,
                 zone.trial_command,
             )
+            # A previous room's service call can outlast the entire panel
+            # response window. Date a normal write at its own dispatch.
+            issued_at = now if trial else self._now()
             command = self.zone_coordinator.note_write_issued(
-                zone, plan, now, request_id, trial=trial
+                zone, plan, issued_at, request_id, trial=trial
             )
             if trial and not await self.companion.ensure_saved(zone, command, now):
                 zone.pending_command, zone.last_command, zone.last_write_at, zone.trial_command = (
@@ -1570,6 +1585,15 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 continue
             ok = await self.adapter.async_set_temperature(zone.entity_id, plan.target)
             if ok:
+                if (
+                    not trial
+                    and zone_id != self.companion.excluded
+                    and zone.mode == ZONE_MODE_AUTO
+                    and decision.source in (SOURCE_DAYTIME, SOURCE_SCHEDULE)
+                    and not zone.auto_adjustments
+                    and plan.target % 1 == 0.5
+                ):
+                    command.automatic_source = decision.source
                 self.zone_coordinator.note_write_succeeded(zone)
                 _LOGGER.debug(
                     "Set %s to %.1f (%s)",
@@ -1629,6 +1653,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if (
                 zone is None
                 or key in self._daytime_hold
+                or REASON_PANEL_WRITEBACK in zone.reason_codes
                 or key == self.companion.excluded
                 or zone.hvac_mode != HVAC_MODE_HEAT
                 or zone.mode != ZONE_MODE_AUTO
@@ -2035,6 +2060,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for zone_id, zone in self.zones.items():
             if (
                 zone_id in self._daytime_hold
+                or REASON_PANEL_WRITEBACK in zone.reason_codes
                 or zone_id == self.companion.excluded
                 or zone.hvac_mode == HVAC_MODE_OFF
                 or zone_request(zone) is None

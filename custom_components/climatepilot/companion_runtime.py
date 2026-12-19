@@ -291,6 +291,8 @@ class CompanionRuntime:
         weather = co.daytime_status.get("zones", {}).get(key, {})
         if not usable:
             block = "等待有效回读或采暖控制恢复"
+        elif c.REASON_PANEL_WRITEBACK in zone.reason_codes:
+            block = "温控器回写与计划不同 · 暂停陪伴"
         elif sun:
             block = sun
         elif normal.source == c.SOURCE_COLD_ADJUSTMENT or (

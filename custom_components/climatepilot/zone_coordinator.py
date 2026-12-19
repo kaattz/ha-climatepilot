@@ -35,14 +35,17 @@ from .const import (
     FEEDBACK_VALID,
     HVAC_ACTION_HEATING,
     HVAC_ACTION_OFF,
+    HVAC_MODE_HEAT,
     HVAC_MODE_OFF,
     OVERRIDE_NEXT_SCHEDULE,
     REASON_ENTITY_UNAVAILABLE,
     REASON_LATE_ECHO,
+    REASON_PANEL_WRITEBACK,
     REASON_THROTTLED,
     REASON_TOLERANCE,
     STATE_UNAVAILABLE,
     STATE_UNKNOWN,
+    ZONE_MODE_AUTO,
 )
 from .models import (
     ConfirmedWrite,
@@ -62,6 +65,10 @@ SYNC_ECHO = "echo"
 SYNC_EXTERNAL = "external"
 SYNC_UNCHANGED = "unchanged"
 SYNC_UNCERTAIN = "uncertain"
+
+# KNX panels can retransmit a whole-degree value ~200 ms after an
+# optimistic half-degree acknowledgement. This is not the 90 s echo window.
+PANEL_WRITEBACK_WINDOW = timedelta(milliseconds=500)
 
 
 def zone_request(zone: ZoneState) -> bool | None:
@@ -212,6 +219,8 @@ class ZoneCoordinator:
         ):
             reported = snapshot.last_updated
             if reported is None or not command.issued_at < reported <= now:
+                # A synthetic confirmation time cannot identify a second frame.
+                command.automatic_source = None
                 reported = now
             superseded = (
                 zone.last_external_change is not None
@@ -241,6 +250,17 @@ class ZoneCoordinator:
         if matches_trial and not user_setpoint:
             return SyncOutcome(SYNC_ECHO, zone.zone_id, value, (REASON_LATE_ECHO,))
 
+        if (
+            not user_setpoint
+            and command is not None
+            and self._is_panel_writeback(zone, command, snapshot, previous, now)
+        ):
+            # The first frame was optimistic. Keep the real reading separate
+            # from the plan without confirming an unachieved temperature.
+            command.panel_target = value
+            zone.last_confirmed_write = None
+            return SyncOutcome(SYNC_ECHO, zone.zone_id, value, (REASON_PANEL_WRITEBACK,))
+
         # KNX can publish its first target long after the entity appears. Treat
         # it like a target available at setup, unless we have a change to resolve.
         if previous is None:
@@ -262,6 +282,9 @@ class ZoneCoordinator:
         # panel or in Home Assistant. It becomes a manual override that
         # automatic arbitration must not touch until its policy expires.
         zone.pending_command = None
+        if command:
+            command.automatic_source = None
+            command.panel_target = None
         self.arbiter.note_external_change(
             zone,
             value,
@@ -270,6 +293,56 @@ class ZoneCoordinator:
             source_entity=zone.entity_id,
         )
         return SyncOutcome(kind=SYNC_EXTERNAL, zone_id=zone.zone_id, value=value)
+
+    @staticmethod
+    def _is_panel_writeback(
+        zone: ZoneState,
+        command: PendingCommand,
+        snapshot: ClimateSnapshot,
+        previous: float | None,
+        now: datetime,
+    ) -> bool:
+        """Recognise one whole-degree retransmission after our exact echo."""
+        echo = zone.last_confirmed_write
+        observed = snapshot.last_updated
+        if not command.automatic_source or echo is None or observed is None:
+            return False
+        if not command.issued_at < echo.at < observed <= now:
+            return False
+        return (
+            observed - command.issued_at <= PANEL_WRITEBACK_WINDOW
+            and command.confirmed
+            and not command.failed
+            and command.panel_target is None
+            and command.zone_id == zone.zone_id
+            and command.entity_id == snapshot.entity_id == zone.entity_id
+            and zone.mode == ZONE_MODE_AUTO
+            and zone.manual_override is None
+            and zone.hvac_mode == HVAC_MODE_HEAT
+            and zone.target_step == 0.5
+            and (zone.last_external_change is None or zone.last_external_change < command.issued_at)
+            and echo.request_id == command.request_id
+            and echo.target == previous == command.target
+            and snapshot.temperature == command.target - 0.5
+        )
+
+    @staticmethod
+    def panel_writeback_applies(zone: ZoneState, decision: SetpointDecision) -> bool:
+        """Release the hold as soon as either the plan or the device changes."""
+        command = zone.last_command
+        if command is None or command.panel_target is None:
+            return False
+        if (
+            command.automatic_source == decision.source
+            and command.target == decision.effective
+            and command.panel_target == zone.actual_setpoint
+            and command.entity_id == zone.entity_id
+            and zone.mode == ZONE_MODE_AUTO
+            and (zone.last_external_change is None or zone.last_external_change < command.issued_at)
+        ):
+            return True
+        command.panel_target = None
+        return False
 
     def _accept_echo(
         self,
@@ -310,6 +383,9 @@ class ZoneCoordinator:
         its startup grace period - the plan then reports why nothing is written.
         """
         target = decision.effective
+
+        if REASON_PANEL_WRITEBACK in decision.reason_codes:
+            return WriteDecision(zone.zone_id, zone.entity_id, target, False, decision.reason_codes)
 
         if not enabled or zone.hvac_mode == HVAC_MODE_OFF:
             return WriteDecision(

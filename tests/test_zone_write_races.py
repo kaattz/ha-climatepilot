@@ -19,6 +19,136 @@ def at(seconds):
     return NOW + timedelta(seconds=seconds)
 
 
+async def _weather_write(hass, forecasts):
+    for row in forecasts[0]:
+        row.update(temperature=10, condition="rainy")
+    co = system(hass)
+    reading(hass, LIVING, temperature=22, current_temperature=20)
+    co._build_zones(co.entry.options)
+    await run_cycle(co, NOW)
+    await hass.async_block_till_done()
+    await run_cycle(co, at(2))
+    assert room_writes(hass) == [21.5]
+    return co
+
+
+@pytest.mark.parametrize("batched", [True, False])
+async def test_panel_writeback_after_exact_weather_echo(hass, forecasts, batched):
+    co = await _weather_write(hass, forecasts)
+    stop = async_track_state_change_event(hass, [LIVING], co._handle_state_event)
+    try:
+        reading(hass, LIVING, at(2.025), temperature=21.5)
+        if not batched:
+            await hass.async_block_till_done()
+            await run_cycle(co, at(2.1))
+        reading(hass, LIVING, at(2.228), temperature=21)
+        reading(hass, LIVING, at(3), hvac_action="idle")
+        await hass.async_block_till_done()
+        await run_cycle(co, at(6))
+        zone = co.zones[ROOM]
+        assert zone.manual_override is None and zone.mode == "auto"
+        assert zone.last_external_change is None and zone.pending_command is None
+        assert zone.actual_setpoint == 21 and zone.effective_setpoint == 21.5
+        assert co.setpoint_source(ROOM) == "daytime"
+        assert "回写" in co.zone_summary(ROOM)
+        report = co.daytime_status["zones"][ROOM]
+        assert report["target"] == 21.5 and "回写" in report["reason"]
+        assert not any(e["category"] == "manual_override" for e in co.timeline)
+        await run_cycle(co, at(180))
+        assert room_writes(hass) == [21.5]
+        assert co.comfort[ROOM].verdict == "unknown"
+        await run_cycle(co, at(8 * 3600))
+        assert co.setpoint_source(ROOM) == "schedule"
+        assert room_writes(hass) == [21.5, 22]
+    finally:
+        stop()
+
+
+@pytest.mark.parametrize("change", ["user", "late", "no_echo", "higher", "larger", "subsequent"])
+async def test_manual_input_still_wins_after_automatic_half_degree(hass, forecasts, change):
+    co = await _weather_write(hass, forecasts)
+    stop = async_track_state_change_event(hass, [LIVING], co._handle_state_event)
+    try:
+        if change != "no_echo":
+            reading(hass, LIVING, at(2.025), temperature=21.5)
+        value = {"higher": 22, "larger": 20}.get(change, 21)
+        when = at(2.501 if change == "late" else 2.228)
+        hass.states.async_set(
+            LIVING,
+            "heat",
+            {**hass.states.get(LIVING).attributes, "temperature": value},
+            timestamp=when.timestamp(),
+            context=Context(user_id="resident") if change == "user" else None,
+        )
+        await hass.async_block_till_done()
+        await run_cycle(co, at(6))
+        zone = co.zones[ROOM]
+        if change == "subsequent":
+            assert zone.manual_override is None
+            value = 20.5
+            reading(hass, LIVING, at(9), temperature=value)
+            await hass.async_block_till_done()
+            await run_cycle(co, at(10))
+        assert zone.manual_override.value == zone.actual_setpoint == value
+        assert co.setpoint_source(ROOM) == "manual"
+        assert room_writes(hass) == [21.5]
+    finally:
+        stop()
+
+
+def _half_degree_schedule(hass):
+    co = system(hass, "off")
+    co.entry.options["zones"][0]["schedule"]["slots"] = [
+        {"at": "09:00", "setpoint": 21.5},
+        {"at": "10:00", "setpoint": 21.5},
+        {"at": "17:00", "setpoint": 22},
+    ]
+    co._build_zones(co.entry.options)
+    return co
+
+
+@pytest.mark.parametrize("release", ["slot", "target"])
+async def test_panel_writeback_at_boundary_expires_with_plan(hass, release):
+    co = _half_degree_schedule(hass)
+    await run_cycle(co, NOW)
+    assert room_writes(hass) == [21.5]
+    reading(hass, LIVING, at(0.025), temperature=21.5)
+    await run_cycle(co, at(0.1))
+    reading(hass, LIVING, at(0.5), temperature=21)
+    await run_cycle(co, at(3))
+    await run_cycle(co, at(80))
+    zone = co.zones[ROOM]
+    assert zone.manual_override is None and zone.last_confirmed_write is None
+    assert room_writes(hass) == [21.5]
+    if release == "slot":
+        await run_cycle(co, at(3600))
+        assert room_writes(hass) == [21.5, 21.5]
+    else:
+        # Change the effective target without changing the slot key.
+        reading(hass, LIVING, at(119), min_temp=22)
+        await run_cycle(co, at(120))
+        assert room_writes(hass) == [21.5, 22]
+    assert "回写" not in co.zone_summary(ROOM)
+
+
+@pytest.mark.parametrize("kind", ["failed", "trial"])
+async def test_failed_and_companion_writes_do_not_mask_external_changes(hass, kind):
+    if kind == "failed":
+        co = _half_degree_schedule(hass)
+        co.adapter.async_set_temperature = AsyncMock(return_value=False)
+        target = 21.5
+    else:
+        co = setup_house(hass)
+        target = 19.5
+    await run_cycle(co, NOW)
+    assert co.zones[ROOM].last_command.target == target
+    reading(hass, LIVING, at(0.025), temperature=target)
+    await run_cycle(co, at(0.1))
+    reading(hass, LIVING, at(0.228), temperature=target - 0.5)
+    await run_cycle(co, at(3))
+    assert co.zones[ROOM].manual_override.value == target - 0.5
+
+
 @pytest.mark.parametrize("first", ["off", "heat", "unavailable", "unknown", "ready"])
 async def test_restart_late_knx_target_keeps_weather_automatic(hass, forecasts, first):
     """HA may load the integration before KNX has a usable setpoint."""
