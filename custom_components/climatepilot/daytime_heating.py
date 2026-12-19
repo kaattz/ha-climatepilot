@@ -475,6 +475,7 @@ class DaytimeHeating:
         schedule: Schedule,
         *,
         indoor: float | None,
+        reported_at: datetime | None,
         request: bool | None,
         sun_exposed: bool,
         step: float,
@@ -530,8 +531,7 @@ class DaytimeHeating:
                 "waiting": waiting,
                 "reason": "正在获取逐小时预报" if waiting else "时段预报不足 · 沿用日程",
             }
-        signal = self.co.hass.states.get(self.co.zones[zone_id].entity_id)
-        trend = room.trend(now, getattr(signal, "last_reported", None), indoor)
+        trend = room.trend(now, reported_at, indoor)
         report["trend"] = trend
         reasons = ["使用备用预报"] if room.forecast.source == self.config["backup_entity"] else []
         base = report["base"]
@@ -591,6 +591,7 @@ class DaytimeHeating:
             and following.setpoint > base
         )
         if early:
+            report["before_restore"] = base
             base = following.setpoint
             reasons.append("提前恢复下一时段")
         allowed = (

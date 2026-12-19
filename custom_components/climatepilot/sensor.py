@@ -1026,7 +1026,15 @@ class EffectiveSetpointSensor(ClimatePilotZoneEntity, SensorEntity):
         room = status.get("zones", {}).get(self._zone_id)
         if room and status.get("mode") in ("preview", "auto"):
             forecast = ("slot", "end", "backup", "mean", "condition", "base")
-            public = (*forecast, "reason", "schedule", "target", "effective", "applied")
+            public = (
+                *forecast,
+                "reason",
+                "schedule",
+                "before_restore",
+                "target",
+                "effective",
+                "applied",
+            )
             detail = {key: room[key] for key in public if key in room}
             detail["mode"] = status["mode"]
             for key in ("next", "tomorrow"):

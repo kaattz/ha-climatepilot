@@ -6,14 +6,12 @@ import asyncio
 import hashlib
 import json
 import logging
-import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from math import isfinite
 from typing import TYPE_CHECKING, Any
 
-from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, State, callback
-from homeassistant.helpers import entity_registry as er
+from homeassistant.core import CALLBACK_TYPE, Event, State, callback
 from homeassistant.helpers.event import (
     async_call_later,
     async_track_state_change_event,
@@ -25,6 +23,7 @@ from homeassistant.util.unit_conversion import TemperatureConverter
 from . import const as c
 from .advisor import report
 from .advisor_store import AdvisorStore, JournalStorage
+from .climate_adapter import knx_temperature_entity
 from .daily_summary import DailySummary
 from .heating_reminder import _celsius
 from .options_flow import burner_confirmed_at
@@ -95,25 +94,6 @@ def _request(token: Any) -> bool | None:
     return None
 
 
-def _knx_temperature(hass: HomeAssistant, thermostat: str) -> str | None:
-    """KNX YAML climates use the room-temperature group address as their first ID."""
-    registry = hass.data.get(er.DATA_REGISTRY)
-    climate = registry.async_get(thermostat) if registry else None
-    if not climate or climate.platform != "knx" or not climate.config_entry_id:
-        return None
-    match = re.fullmatch(r"(\d+/\d+/\d+)(?:_(?:\d+/\d+/\d+|None)){3}", climate.unique_id)
-    if not match:
-        return None
-    entity = registry.async_get_entity_id("sensor", "knx", match[1])
-    sensor = registry.async_get(entity) if entity else None
-    if not sensor or sensor.disabled_by or sensor.config_entry_id != climate.config_entry_id:
-        return None
-    kind = sensor.device_class or sensor.original_device_class
-    if not kind and (state := hass.states.get(entity)):
-        kind = state.attributes.get("device_class")
-    return entity if kind == "temperature" else None
-
-
 class AdvisorRuntime:
     """One observer per config entry. Keep state while loading, never wait on a device path."""
 
@@ -171,7 +151,7 @@ class AdvisorRuntime:
         self._room_sensors = {
             key: sensor
             for key, zone in self.co.zones.items()
-            if (sensor := _knx_temperature(self.hass, zone.entity_id))
+            if (sensor := knx_temperature_entity(self.hass, zone.entity_id))
         }
         watched = self._watch()
         if watched != self._states.keys():

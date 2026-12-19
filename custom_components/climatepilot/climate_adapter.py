@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -34,6 +35,7 @@ from typing import Any
 
 from homeassistant.const import ATTR_TEMPERATURE
 from homeassistant.core import HomeAssistant, State, callback
+from homeassistant.helpers import entity_registry as er
 
 from .const import (
     DEFAULT_MAX_TEMP,
@@ -69,6 +71,25 @@ CONF_ZONE_TOLERANCE = "tolerance"
 
 #: States in which a climate entity carries no trustworthy feedback at all.
 _NULL_STATES = (STATE_UNAVAILABLE, STATE_UNKNOWN)
+
+
+def knx_temperature_entity(hass: HomeAssistant, thermostat: str) -> str | None:
+    """Resolve the temperature group in the same KNX YAML entry, never by name."""
+    registry = hass.data.get(er.DATA_REGISTRY)
+    climate = registry.async_get(thermostat) if registry else None
+    if not climate or climate.platform != "knx" or not climate.config_entry_id:
+        return None
+    match = re.fullmatch(r"(\d+/\d+/\d+)(?:_(?:\d+/\d+/\d+|None)){3}", climate.unique_id)
+    if not match:
+        return None
+    entity = registry.async_get_entity_id("sensor", "knx", match[1])
+    sensor = registry.async_get(entity) if entity else None
+    if not sensor or sensor.disabled_by or sensor.config_entry_id != climate.config_entry_id:
+        return None
+    kind = sensor.device_class or sensor.original_device_class
+    if not kind and (state := hass.states.get(entity)):
+        kind = state.attributes.get("device_class")
+    return entity if kind == "temperature" else None
 
 
 @dataclass(frozen=True, slots=True)

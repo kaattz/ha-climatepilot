@@ -1,10 +1,12 @@
 """Replay real coordinator cycles with local hourly forecast responses."""
 
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from homeassistant.core import SupportsResponse
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_state_change_event
 from test_coordinator_smoke import (
     BOILER,
@@ -21,12 +23,14 @@ from test_coordinator_smoke import hass as hass
 
 from custom_components.climatepilot import const as c
 from custom_components.climatepilot.daytime_settings import DEFAULT_DAYTIME
+from custom_components.climatepilot.sensor import EffectiveSetpointSensor
 from custom_components.climatepilot.temperature_arbiter import active_slot_key
 
 NOW = datetime(2026, 12, 18, 9, tzinfo=UTC)
 LUX = "sensor.balcony_lux"
 WEATHER = "weather.hourly"
 ROOM = "living_room"
+PROBE = "sensor.knx_same_address"
 
 
 @pytest.fixture
@@ -96,6 +100,160 @@ def room_writes(hass):
         for service, data in calls_to(hass, "climate")
         if service == "set_temperature" and data["entity_id"] == LIVING
     ]
+
+
+@pytest.fixture
+def knx(hass):
+    climate = SimpleNamespace(
+        platform="knx", config_entry_id="bus", unique_id="11/4/4_12/3/4_12/3/4_None"
+    )
+    probe = SimpleNamespace(config_entry_id="bus", disabled_by=None, device_class="temperature")
+    records = {LIVING: climate, PROBE: probe}
+    hass.data[er.DATA_REGISTRY] = SimpleNamespace(
+        async_get=records.get,
+        async_get_entity_id=lambda *key: PROBE if key == ("sensor", "knx", "11/4/4") else None,
+    )
+    return climate
+
+
+def telegram(hass, now, value="21", unit="°C"):
+    hass.states.async_set(PROBE, value, {"unit_of_measurement": unit}, timestamp=now.timestamp())
+
+
+@pytest.mark.parametrize("mode", ["auto", "preview"])
+async def test_knx_same_value_report_keeps_daytime_target_without_refreshing_panel(
+    hass, forecasts, knx, mode
+):
+    co = system(hass, mode)
+    old = NOW - timedelta(hours=1)
+    reading(hass, LIVING, old)
+    telegram(hass, old)
+    telegram(hass, NOW)
+    assert hass.states.get(PROBE).last_updated == old
+    await load(hass, co)
+    assert hass.states.get(LIVING).last_reported == old
+    assert co.daytime_status["zones"][ROOM]["target"] == 21
+    assert co.daytime_status["zones"][ROOM]["request"] is None
+    public = EffectiveSetpointSensor(co, ROOM).extra_state_attributes["daytime"]
+    assert "indoor" not in public and PROBE not in str(public)
+    assert co.zones[ROOM].manual_override is None
+    assert room_writes(hass) == ([21] if mode == "auto" else [])
+    if mode == "auto":
+        assert co.zones[ROOM].pending_command is not None
+        assert co.zones[ROOM].actual_setpoint == 19
+    # Only distinct telegram times are evidence, never repeated audit reads.
+    for minute in (2, 26, 29, 30):
+        now = NOW + timedelta(minutes=minute)
+        if minute != 30:
+            telegram(hass, now)
+        await run_cycle(co, now)
+    assert co.daytime_status["zones"][ROOM]["trend"] == 0
+    expires = NOW + timedelta(minutes=59)
+    await run_cycle(co, expires)
+    assert co.daytime_status["zones"][ROOM]["target"] is None
+    assert (ROOM in co._daytime_hold) is (mode == "auto")
+
+
+async def test_knx_conflict_before_dispatch_cancels_weather_write(hass, forecasts, knx):
+    co = system(hass)
+    reading(hass, LIVING, NOW - timedelta(hours=1))
+    telegram(hass, NOW)
+    apply = co._async_apply_zone_writes
+
+    async def interrupt(now):
+        if ROOM in co.zone_decisions:
+            telegram(hass, now, "20")
+        await apply(now)
+
+    with patch.object(co, "_async_apply_zone_writes", interrupt):
+        await load(hass, co)
+    assert hass.states.get(PROBE).state == "20"
+    assert not room_writes(hass) and co.zones[ROOM].pending_command is None
+    assert ROOM in co._daytime_hold and ROOM not in co.zone_decisions
+    assert co.zones[ROOM].effective_setpoint is None
+    report = co.daytime_status["zones"][ROOM]
+    assert report["target"] is report["effective"] is None
+    assert not report["applied"] and report["hold"]
+    assert "失效" in report["reason"]
+    assert co.comfort[ROOM].verdict == c.COMFORT_UNKNOWN
+    await run_cycle(co, NOW + timedelta(seconds=4))
+    assert ROOM in co._daytime_hold
+
+
+async def test_knx_fresh_thermostat_keeps_priority_until_deadline(hass, forecasts, knx):
+    co = system(hass)
+    reading(hass, LIVING, NOW - timedelta(minutes=29))
+    telegram(hass, NOW, "20")
+    await load(hass, co)
+    info = co.daytime_status["zones"][ROOM]
+    assert info["request"] is True and info["target"] == 21
+    await run_cycle(co, NOW + timedelta(minutes=1))
+    assert ROOM in co._daytime_hold
+    telegram(hass, NOW + timedelta(minutes=2))
+    await run_cycle(co, NOW + timedelta(minutes=2))
+    assert ROOM not in co._daytime_hold
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "address",
+        "entry",
+        "conflict",
+        "invalid",
+        "offline",
+        "unavailable",
+        "unit",
+        "future",
+        "no_target",
+    ],
+)
+async def test_knx_untrusted_report_cannot_unlock_stale_room(hass, forecasts, knx, kind):
+    co = system(hass)
+    old = NOW - timedelta(minutes=30)
+    reading(
+        hass,
+        LIVING,
+        old,
+        state="unavailable" if kind == "offline" else "heat",
+        temperature=None if kind == "no_target" else 19,
+    )
+    if kind == "address":
+        knx.unique_id = "11/4/5_11/4/4_12/3/4_None"
+    elif kind == "entry":
+        knx.config_entry_id = "other"
+    raw = {"conflict": "21.1", "invalid": "bad", "unavailable": "unavailable"}.get(kind, "21")
+    telegram(
+        hass,
+        NOW + timedelta(minutes=1) if kind == "future" else NOW,
+        raw,
+        "KX" if kind == "unit" else "°C",
+    )
+    await load(hass, co)
+    assert ROOM in co._daytime_hold and ROOM not in co.zone_decisions
+    assert not room_writes(hass)
+
+
+async def test_knx_confirmation_keeps_external_request_deadline_and_manual_control(
+    hass, forecasts, knx
+):
+    co = system(hass)
+    co.zones[ROOM].hvac_action_entity = "binary_sensor.valve"
+    old = NOW - timedelta(hours=1)
+    reading(hass, "binary_sensor.valve", old, state="on")
+    reading(hass, LIVING, old, temperature=21)
+    co.zones[ROOM].actual_setpoint = 21
+    telegram(hass, NOW, "69.8", "°F")
+    await load(hass, co)
+    info = co.daytime_status["zones"][ROOM]
+    assert info["target"] == 21 and info["request"] is None
+    reading(hass, LIVING, NOW + timedelta(minutes=1), temperature=20)
+    await run_cycle(co, NOW + timedelta(minutes=1))
+    later = NOW + timedelta(minutes=32)
+    telegram(hass, later)
+    await run_cycle(co, later)
+    assert co.zone_decisions[ROOM].source == "manual"
+    assert not room_writes(hass)
 
 
 async def test_preview_matches_disabled_calls_and_auto_only_changes_weather_slot(hass, forecasts):

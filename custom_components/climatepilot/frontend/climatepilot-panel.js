@@ -39,7 +39,7 @@ const css = `
   svg { display: block; width: 16px; height: 16px; flex: none }
   header { position: sticky; top: 0; z-index: 1; background: var(--surface); border-bottom: 1px solid var(--line) }
   header,main { width: calc(100% - 32px); max-width: 1184px; margin-inline: auto }
-  .bar,.row,.headline,.zone,.stats,.event { display: flex; align-items: center; gap: 9px }
+  .bar,.row,.headline,.zone,.event { display: flex; align-items: center; gap: 9px }
   .bar { height: 46px; padding-inline: 14px }
   #menu { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 50%; color: var(--icon); margin-left: -10px }
   .bar > svg { color: var(--amber); width: 20px; height: 20px }
@@ -56,11 +56,11 @@ const css = `
   main { padding-block: 10px; display: grid; gap: 10px }
   .top,.rooms,.metrics,.tiles { display: grid; gap: 10px }
   .top { grid-template-columns: minmax(0, 43fr) minmax(0, 56fr) }
-  .rooms { grid-template-columns: repeat(auto-fit,minmax(min(100%,304px),1fr)) }
+  .rooms { grid-template-columns: repeat(auto-fit,minmax(min(100%,304px),1fr)); align-items: start }
   .metrics { grid-template-columns: repeat(2,minmax(0,1fr)) }
   .card { padding: 12px 14px; border: 1px solid var(--line); background: var(--surface);
     border-radius: 18px; box-shadow: 0 2px 9px #18202A03 }
-  .tile,.icon,.badge,.stats { background: var(--surface) }
+  .tile,.icon,.badge { background: var(--surface) }
   .icon { flex: none; display: grid; place-items: center; height: 26px; width: 26px;
     color: var(--icon); background: var(--soft); border-radius: 50% }
   .icon.good { background: var(--mint); color: var(--jade) }
@@ -70,7 +70,7 @@ const css = `
   .headline svg { width: 18px; height: 18px }
   .headline h3 { font-size: 16px; line-height: 1.35 }
   .supply { display: block; margin-top: 2px; color: var(--muted); font-size: 12px; line-height: 1.4; overflow-wrap: anywhere }
-  .supply b,.zone strong,.stats b { color: var(--ink) }
+  .supply b,.zone strong { color: var(--ink) }
   .heating-reminder { margin-block: 7px; padding: 7px 10px; background: var(--soft);
     color: var(--muted); font-size: 12px; line-height: 1.55; border-radius: 9px }
   .heating-reminder.suggest { background: var(--warm); color: var(--ink) }
@@ -79,10 +79,10 @@ const css = `
   .zone { width: 100%; min-height: 25px; padding: 2px; border-radius: 8px; overflow-wrap: anywhere }
   .zone strong { min-width: 16%; max-width: 33%; font-size: 13px }
   .zone small { color: var(--muted); flex: 1; font-size: 12px }
-  .badge { display: inline-flex; align-items:center; flex: none; font-size: 12px; font-weight: 600;
+  .badge,.room-request { display: inline-flex; align-items:center; flex: none; font-size: 12px; font-weight: 600;
     padding: 2px 9px; gap: 5px; border-radius: 100px; background: var(--soft); color: var(--muted) }
   .badge::before { content: ""; border-radius: 50%; width: 6px; height: 6px; background: currentColor }
-  .badge.heat { color: var(--hot); background: var(--warm) }
+  .badge.heat,.room-request.heat { color: var(--hot); background: var(--warm) }
   .badge.ok { color: var(--ok); background: var(--mint) }
   .history { border-top: 1px solid var(--line); margin-top: 7px; padding-top: 6px; color: var(--muted) }
   .timeline { margin-top: 3px; max-height: 40px; overflow: auto; padding-left: 3px; scrollbar-width: thin }
@@ -101,20 +101,36 @@ const css = `
   .overview .tile { min-height: 57px; padding: 8px }
   .tile small { display:block; color: var(--muted); font-size: 12px; margin-bottom: 2px }
   .tile b { font-size: 16px; font-weight: 650; white-space: nowrap }
-  .tile b.description { font-size: 12px; white-space: normal; line-height: 1.4; text-wrap: balance }
   .supply b,.probes b { white-space: nowrap }
   .tile.active { border-color: var(--edge); background: linear-gradient(135deg, color-mix(in srgb, var(--warm) 45%, var(--surface)), var(--surface)) }
-  .tile.active b,.stats .minutes.hot { color: var(--hot) }
+  .tile.active b,.room-stat .minutes.hot { color: var(--hot) }
   .comfort-cold { color: var(--cold) }
   .comfort-ok { color: var(--ok) }
   .comfort-hot { color: var(--overheat) }
-  .tile:is(.comfort-cold,.comfort-ok,.comfort-hot) .icon {
-    color: inherit; background: color-mix(in srgb, currentColor 12%, var(--surface)) }
-  .stats { width: 100%; margin: 6px 0; background: var(--strip); border: 1px solid var(--line); border-radius: 12px;
-    min-height: 26px; padding: 4px; font-size: 12px; color: var(--muted); justify-content: center; flex-wrap: wrap; gap: 3px 8px }
-  .stats span + span::before { content: "·"; margin-right: 8px; color: var(--time) }
-  .stats b { font-size: 13px; margin-left: 4px }
-  .stats .minutes { color: var(--muted) }
+  .room .row { min-height: 26px; gap: 7px }
+  .room .row > svg { width: 24px; height: 24px }
+  .room h2 { font-size: 16px }
+  .room-request { padding: 2px 8px; gap: 3px }
+  .room-request svg { width: 14px; height: 14px }
+  .room-temperatures { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); margin: 13px 0 9px }
+  .room-temperatures button { text-align: center; border-radius: 0; line-height: 1.25 }
+  .room-temperatures button + button { border-left: 1px solid var(--line) }
+  .room-temperatures small { display: block; font-size: 12px; color: var(--muted) }
+  .room-temperatures b { display: block; font-size: 24px; margin-top: 3px; font-weight: 650; letter-spacing: -.5px }
+  .room-temperatures .goal b { color: var(--hot) }
+  .room summary,.room-comfort,.room-reason { display: flex; align-items: center; gap: 5px }
+  .room summary { min-height: 30px; font-weight: 500; color: var(--muted); overflow-wrap: anywhere; flex-wrap: wrap }
+  .room summary::-webkit-details-marker { display: none }
+  .room-comfort { font-weight: 600 }
+  .room-reason { margin-left: auto; flex: none }
+  .room details[open] summary > svg { transform: rotate(180deg) }
+  .room details p,.room-stamp { font-size: 12px; line-height: 1.65; margin-top: 4px; color: var(--muted) }
+  .room-stamp { flex-basis: 100%; margin-top: 0 }
+  .room-plan { width: 100%; font-size: 12px; line-height: 1.65; border-top: 1px solid var(--line); padding-top: 8px; overflow-wrap: anywhere }
+  .room-stat { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 18px; width: 100%;
+    padding: 9px 0; font-size: 12px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere }
+  .room-stat strong { min-width: min(9em,100%); font-size: 13px }
+  .room-stat span { color: var(--muted) }
   .empty { color: var(--muted); padding-block: 4px }
   details.card { padding-block: 8px }
   details summary { font-size: 13px; font-weight: 650 }
@@ -124,10 +140,6 @@ const css = `
   .metrics button { display: flex; justify-content: space-between; gap: 10px; width: 100%; padding-block: 10px; border-bottom: 1px solid var(--line) }
   .metrics span { color: var(--muted); font-size: 12px; overflow-wrap: anywhere }
   .metrics b { text-align: end; overflow-wrap: anywhere }
-  .room summary::after { content: "⌄"; font-weight: 700 }
-  .room details[open] summary::after { content: "⌃" }
-  .room details p { margin: 0 4px 6px; font-size: 12px }
-  .room .stats { font-weight: 400 }
   .advisor { background: var(--strip); padding: 6px 10px; margin: 6px 0; border-radius: 9px; font-size: 12px }
   .advisor b { margin-right: 8px; font-size: 13px }
   .report { border-top: 1px solid var(--line); margin-top: 10px; overflow-wrap: anywhere }
@@ -141,6 +153,7 @@ const css = `
   .daily-room span:last-child { color: var(--muted) }
   @media (hover:hover) {
     .tile:enabled:hover { border-color: var(--time) }
+    .room-temperatures button:enabled:hover,.room-stat:hover { background: var(--soft) }
     #menu:hover,.zone:enabled:hover,.metrics button:enabled:hover { background: var(--soft) }
   }
   @media (max-height: 799px) {
@@ -152,8 +165,7 @@ const css = `
       .history { display: flex; gap: 10px; margin-top: 5px; padding-top: 5px }
       .history h3 { flex: none }
       .timeline { flex: 1; margin-top: 0 }
-      .room .tile { padding-block: 4px }
-      .stats { margin-block: 4px; padding-block: 2px }
+      .room-temperatures { margin-block: 7px 4px }
       details.card { padding-block: 6px }
     }
   }
@@ -175,7 +187,9 @@ const css = `
     .timeline { max-height: 65px }
     .overview .tile { padding: 8px; gap: 8px }
     .overview .icon { width: 26px; height: 26px }
-    .stats { min-height: 32px }
+    .room summary { min-height: 34px }
+    .room-stat { display: grid; grid-template-columns: auto auto auto; gap: 5px 8px }
+    .room-stat strong { grid-column: 1/-1 }
   }
   @container pilot (max-width: 490px) {
     #whole:not([hidden]) + #settings span { display: none }
@@ -184,12 +198,12 @@ const css = `
     .tile { padding: 7px; gap: 6px }
     .zone { gap: 6px }
     .badge { padding-inline: 7px }
-    .stats { gap: 3px 6px }
-    .stats span + span::before { margin-right: 6px }
     .event { gap: 6px }
   }
   @container pilot (max-width: 355px) {
     .tile .icon { display: none }
+    .room-temperatures b { font-size: 20px }
+    .room .row { gap: 4px }
     .zone { flex-wrap: wrap }
   }
 `;
@@ -207,7 +221,11 @@ const paths = {
   flame: "M12 3c1 6-5 7-5 12a5 5 0 0 0 10 0c0-2-1-4-2-5l-2 2c1-3 1-6-1-9Z",
   fire: "M12 1C14 10 5 9 5 16a7 7 0 0 0 14 0q0-4-3-8 0 3-2 4 2-6-2-11ZM9 16l2-3q0 2 2 2l1-2q3 6-2 6a3 3 0 0 1-3-3Z",
   check: "M5 12l5 5 9-10",
-  sofa: "M4 11V8q0-2 2-2h12q2 0 2 2v3M3 11h18v6q0 1-1 1H4q-1 0-1-1zM6 18v2m12-2v2",
+  sofa: "M4 10V7q0-3 3-3h10q3 0 3 3v3M6 14v-2a2 2 0 0 0-4 0v4q0 2 2 2h16q2 0 2-2v-4a2 2 0 0 0-4 0v2ZM5 18v2m14-2v2",
+  single: "M4 20v-6l2-5V6q0-2 2-2h8q2 0 2 2v3l2 5v6M6 9h12M4 14h16M4 18h16",
+  snow: "M12 2v20M3.34 7l17.32 10M3.34 17 20.66 7M9 4l3 3 3-3M9 20l3-3 3 3M4 11l4-1-1-4m10 12-1-4 4-1M4 13l4 1-1 4M17 6l-1 4 4 1",
+  clock: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM12 6v6l4 2",
+  down: "M5 9l7 7 7-7",
   bed: "M3 19V9q0-2 2-2h14q2 0 2 2v10M3 14h18M6 14v-4h4v4m4 0v-4h4v4",
   room: "M3 11l9-8 9 8M5 10v10h14V10M10 20v-6h4v6",
 };
@@ -243,16 +261,17 @@ function entity(states, id, keepUnknownAttrs = false) {
     link: item ? `data-entity="${esc(id)}"` : "disabled",
   };
 }
-function tile(item, name, symbol, value, tone = "", accent = "") {
-  return `<button class="tile ${tone === "active" ? "active" : accent}" ${item.link}>
+function tile(item, name, symbol, value, tone = "") {
+  return `<button class="tile ${tone === "active" ? "active" : ""}" ${item.link}>
     ${icon(symbol, tone === "good" ? "good" : "")}
-    <span><small>${name}</small><b class="${tone === "description" ? "description" : ""}">${esc(value)}</b></span></button>`;
+    <span><small>${name}</small><b>${esc(value)}</b></span></button>`;
 }
 
 // HA can still have earlier wording in sensor attributes and timeline entries.
 const demandText = value => String(value ?? "").replaceAll("正在要热", "请求供暖").replaceAll("未要热", "暂无请求");
 
 function roomSymbol(title) {
+  if (/次卧|guest bedroom/i.test(title)) return "single";
   return /卧|bedroom/i.test(title) ? "bed" : /客厅|living/i.test(title) ? "sofa" : "room";
 }
 
@@ -302,6 +321,26 @@ function roomPower({zone_id, hvac_mode}, title) {
     data-zone-id="${esc(zone_id)}" aria-checked="${hvac_mode === "heat"}"><span></span></button>`;
 }
 
+// The advisor reports °C. HA may have converted the effective-setpoint sensor.
+function roomGoal(target) {
+  const n = num(target.state);
+  const unit = target.attrs.unit_of_measurement;
+  if (n === null || (unit && unit !== "°C" && unit !== "°F")) return null;
+  return unit === "°F" ? Math.round((n - 32) * 50 / 9) / 10 : n;
+}
+
+function roomStats(verdict, title) {
+  if (!verdict) return "";
+  const a = verdict.attrs;
+  const minutes = num(a.overheated_minutes);
+  const duty = num(a.demand_duty_pct);
+  return `<button class="room-stat" ${verdict.link}><strong>${esc(title)}</strong>
+    <span>达标率 ${format(a.compliance_pct, "%", 1)}</span>
+    <span class="minutes${minutes > 0 ? " hot" : ""}">超温 ${format(minutes, " 分钟")}</span>
+    <span>请求占比 ${duty === null ? "暂无样本" : format(duty, "%", 1) + " · " + format(a.demanding_minutes, " 分钟")}</span>
+  </button>`;
+}
+
 function room(hass, id, key, controls, reading) {
   const get = suffix => entity(hass.states, `sensor.cp_${key}_${suffix}`);
   const target = entity(hass.states, id, true);
@@ -331,8 +370,9 @@ function room(hass, id, key, controls, reading) {
     timeZone:hass.config?.time_zone, year:"numeric", month:"2-digit", day:"2-digit",
     hour:"2-digit", minute:"2-digit", hourCycle:"h23",
   }).format(reported) + " · 已过期" : "";
-  const setLabel = reading.target == null && last?.target != null ? "上次设定" : "温控器设定";
-  const tempLabel = reading.current == null && last?.current != null ? "上次室温" : "房间温度";
+  const pastTarget = reading.target == null && last?.target != null;
+  const setLabel = pastTarget ? "上次设定" : "温控器设定";
+  const tempLabel = reading.current == null && last?.current != null ? "上次室温" : "实际室温";
   const setTemp = temp(reading.target ?? last?.target);
   const roomTemp = temp(reading.current ?? last?.current);
   const values = setLabel + " " + setTemp + " · " + (last ? tempLabel : "室温") + " " + roomTemp;
@@ -340,37 +380,46 @@ function room(hass, id, key, controls, reading) {
   const summary = stamp ? detail + " · " + esc(stamp) : detail;
   const tooltip = [demand, !off && comfort, values, stamp].filter(Boolean).join(" · ");
   const row = off ? "暂停调节" : esc(last ? values : "设定 " + setTemp) + " · " + rowStatus;
-  const minutes = verdict?.attrs?.overheated_minutes;
-  const duty = num(verdict?.attrs?.demand_duty_pct);
+  const goal = off ? null : roomGoal(target);
+  const day = target.attrs.daytime;
+  const origin = target.attrs.source || source.state;
+  const weather = goal !== null && origin === "daytime" && day?.mode === "auto" && day.applied;
+  const early = weather && day.before_restore != null;
+  const reason = off ? "已关闭" : goal === null ? "目标待确认" :
+    early ? "提前恢复" : label(origin) === "—" ? "调温详情" : label(origin);
+  const steps = ["原始日程 " + degree(reading.plan)];
+  if (early) steps.push("天气调温 " + degree(day.before_restore));
+  else if (weather && day.base != null && day.base !== goal) steps.push("天气基准 " + degree(day.base));
+  if (goal !== null && (origin !== "schedule" || goal !== reading.plan)) steps.push(reason + " " + degree(goal));
+  const comfortIcon = {cold:"snow",ok:"check",hot:"flame"}[reading.status];
+  const heating = !off && reading.request === true;
   return {
     fact: `<p class="empty">${esc(title)} · ${summary}</p>`,
-    dutyRow: !verdict ? "" : `<button ${verdict.link}><span>${esc(title)}</span><b>${duty === null ? "暂无样本" :
-      format(duty, "%", 1) + " · " + format(verdict.attrs.demanding_minutes, " 分钟")}</b></button>`,
+    stats: roomStats(verdict, title),
     row: `<button class="zone" ${target.link} title="${esc(tooltip)}">
       <strong>${esc(short)}</strong><small>${row}${stamp ? "<br>" + esc(stamp) : ""}</small>
       <span class="badge ${tone}">${esc(badge)}</span></button>`,
     card: `<section class="card room">
-      <div class="row">${icon(roomSymbol(title))}<h2>${esc(title)}</h2>${controls ? roomPower(target.attrs, title) : ""}</div>
+      <div class="row">${svg(roomSymbol(title))}<h2>${esc(title)}</h2>
+        <span class="room-request${heating ? " heat" : ""}">${heating ? svg("flame") : ""}${request}</span>
+        ${controls ? roomPower(target.attrs, title) : ""}</div>
+      <div class="room-temperatures">
+        <button ${current.link}><small>${tempLabel}</small><b>${degree(reading.current ?? last?.current)}</b></button>
+        <button class="goal" ${target.link}><small>当前目标</small><b>${degree(goal)}</b></button>
+        <button disabled><small>${pastTarget ? "上次设定" : "温控设定"}</small><b>${degree(reading.target ?? last?.target)}</b></button>
+      </div>
       <details data-detail="room-${esc(key)}">
-        <summary class="stats">
-          ${stamp ? `<span>${esc(stamp)}</span>` : ""}
-          ${verdict ? `<span>24h 计算目标达标率<b>${format(verdict.attrs.compliance_pct, "%", 1)}</b></span>
-          <span>超温<b class="minutes ${num(minutes) > 0 ? "hot" : ""}">${format(minutes, " 分钟")}</b></span>` :
-            stamp ? "" : "查看房间详情"}
+        <summary>
+          <span class="room-comfort ${accent}">${accent ? svg(comfortIcon) : ""}${esc(comfort)}</span>
+          <span class="room-reason">${svg("clock")}${esc(reason)}</span>${svg("down")}
+          ${stamp ? `<span class="room-stamp">${esc(stamp)}</span>` : ""}
         </summary>
-        ${verdict ? '<p class="empty">近 24 小时，按控制计算目标</p>' : ""}
+        <button class="room-plan" ${source.link}>${esc(steps.join(" → "))}</button>
+        ${day ? `<p>${weather ? esc(day.reason) : "天气调温 · " + dayReason(day)}</p>` : ""}
         <p>${detail}</p>
-        <p>${esc(reading.advice)}</p>
-        ${target.attrs.daytime ? `<p>天气调温 · ${dayReason(target.attrs.daytime)}</p>` : ""}
+        ${reading.advice ? `<p>${esc(reading.advice)}</p>` : ""}
         ${companionDetail(target.attrs.companion, reading)}
-      </details>
-      <div class="tiles">
-        ${tile({link:"disabled"}, setLabel, "thermometer", setTemp)}
-        ${tile(current, tempLabel, "thermometer", roomTemp)}
-        ${tile({link:"disabled"}, "舒适判定", comfortable ? "check" : "thermometer", comfort,
-          comfortable ? "good" : "description", accent)}
-        ${tile(source, "计划目标", "calendar", temp(reading.plan))}
-      </div></section>`,
+      </details></section>`,
   };
 }
 
@@ -502,8 +551,9 @@ function analysis(hass, summary, rooms, supply, report) {
       ${old.quality === "valid" && old.includes_dhw === false && old.histogram_heating ?
         totals(Object.entries(old.histogram_heating).map(([k,v]) => `${k} · ${format(v)} 次`)) : ""}` : ""}
     ${combinations(report)}
-    ${rooms.some(r => r.dutyRow) ? `<h3>近 24 小时供暖请求占比</h3><div class="metrics">${rooms.map(r => r.dutyRow).join("")}</div>
-      <p class="empty">按各房间有效观测时长计算。</p>` : ""}
+    ${rooms.some(r => r.stats) ? `<h3>近 24 小时房间统计</h3>
+      <p class="empty">按控制计算目标统计达标率和超温时长。各项占比只计算有效观测时段。</p>
+      ${rooms.map(r => r.stats).join("")}` : ""}
     <p class="empty">${esc(summary)}</p>
     ${supply.attrs.feedback_blocked_reason ? `<p class="empty">${esc(supply.attrs.feedback_blocked_reason)}</p>` : ""}</details>`;
 }

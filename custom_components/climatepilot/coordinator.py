@@ -37,10 +37,11 @@ from homeassistant.helpers.event import (
 )
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
+from homeassistant.util.unit_conversion import TemperatureConverter
 
 from .advisor_runtime import AdvisorRuntime
 from .aux_load import AuxLoadController, AuxLoadState
-from .climate_adapter import ClimateAdapter, ClimateSnapshot
+from .climate_adapter import ClimateAdapter, ClimateSnapshot, knx_temperature_entity
 from .comfort_diagnostics import ComfortAnalyser, ComfortVerdict
 from .companion_runtime import CompanionRuntime
 from .const import (
@@ -145,7 +146,7 @@ from .heat_source import (
     HeatSourceInput,
     HeatSourceStateMachine,
 )
-from .heating_reminder import HeatingReminder
+from .heating_reminder import HeatingReminder, _celsius
 from .heating_switches import ECHO_TIMEOUT, HeatingSwitches
 from .models import (
     AuxLoadConfig,
@@ -1335,6 +1336,32 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             and 0 <= (now - state.last_reported).total_seconds() < 2 * DEFAULT_PERIODIC_AUDIT
         )
 
+    def _daytime_reported_at(
+        self, state: State | None, indoor: float | None, now: datetime
+    ) -> datetime | None:
+        """A matching KNX telegram confirms only the panel's unchanged room temperature."""
+        if (
+            not state
+            or state.state != HVAC_MODE_HEAT
+            or indoor is None
+            or state.last_reported > now
+        ):
+            return None
+        if self._fresh_room_state(state, now):
+            return state.last_reported
+        entity = knx_temperature_entity(self.hass, state.entity_id)
+        sensor = self.hass.states.get(entity) if entity else None
+        if not sensor or not self._fresh_room_state(sensor, now):
+            return None
+        unit = sensor.attributes.get("unit_of_measurement")
+        if not isinstance(unit, str) or unit not in TemperatureConverter.VALID_UNITS:
+            return None
+        try:
+            value = _celsius(float(sensor.state), unit)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return sensor.last_reported if value == indoor else None
+
     def _daytime_room(self, zone: ZoneState, schedule: Schedule, now: datetime) -> dict[str, Any]:
         """Validate current thermostat data independently of any saved room history."""
         engine = self.daytime
@@ -1346,18 +1373,16 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if state
             else None
         )
+        reported_at = self._daytime_reported_at(state, snapshot.current_temperature, now)
         valid = (
-            self._fresh_room_state(state, now)
+            reported_at is not None
             and unit == "°C"
-            and snapshot.current_temperature is not None
             and snapshot.temperature is not None
             and zone.feedback_quality == FEEDBACK_VALID
         )
-        request = zone_request(zone)
-        if zone.hvac_action_entity and not self._fresh_room_state(
-            self.hass.states.get(zone.hvac_action_entity), now
-        ):
-            request = None
+        # A temperature telegram says nothing about a separate demand channel.
+        demand = self.hass.states.get(zone.hvac_action_entity) if zone.hvac_action_entity else state
+        request = zone_request(zone) if self._fresh_room_state(demand, now) else None
         skip = None
         if zone.manual_override and zone.manual_override.is_active(now):
             skip = "手动调温优先"
@@ -1376,6 +1401,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             now,
             schedule,
             indoor=snapshot.current_temperature if valid else None,
+            reported_at=reported_at,
             request=request,
             sun_exposed=zone.zone_id in self._sun_exposed,
             step=zone.target_step,
@@ -1393,6 +1419,14 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "applied": False,
             "hold": bool(skip or report["waiting"]),
         }
+
+    def _hold_daytime_target(self, zone: ZoneState, report: dict[str, Any]) -> None:
+        """Withdraw a decision before this cycle's comfort and feedback calculations."""
+        self._daytime_hold.add(zone.zone_id)
+        self.zone_decisions.pop(zone.zone_id, None)
+        zone.effective_setpoint = zone.actual_setpoint if report["waiting"] else None
+        zone.reason_codes = ()
+        report.update(hold=True, applied=False, effective=zone.effective_setpoint)
 
     def _async_arbitrate_zones(self, now: datetime) -> None:
         cold_delta = self._cold_adjustment_delta(now)
@@ -1443,11 +1477,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 aux_delta = self._aux_delta(zone, now, base_decision.effective)
             # Neither a pending forecast nor a stale reading authorizes a setback.
             if use_weather and report["hold"]:
-                self._daytime_hold.add(zone_id)
-                self.zone_decisions.pop(zone_id, None)
-                zone.effective_setpoint = zone.actual_setpoint if report["waiting"] else None
-                zone.reason_codes = ()
-                report["effective"] = zone.effective_setpoint
+                self._hold_daytime_target(zone, report)
                 reports[zone_id] = report
                 continue
 
@@ -1563,6 +1593,22 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if controls[zone_id] != zone.control_stamp or self._room_reads.get(
                 zone_id
             ) != self.adapter.snapshot(zone.entity_id):
+                self._zone_retry_deadlines.append(now + timedelta(seconds=1))
+                continue
+            # A KNX temperature report can change while the climate snapshot stays put.
+            report = self.daytime_status.get("zones", {}).get(zone_id)
+            if (
+                self.daytime_status.get("mode") == "auto"
+                and report
+                and report["slot"]
+                and decision.source in (SOURCE_DAYTIME, SOURCE_SCHEDULE)
+                and self._daytime_reported_at(
+                    self.hass.states.get(zone.entity_id), zone.current_temperature, self._now()
+                )
+                is None
+            ):
+                report.update(target=None, requested=None, reason="室温读数失效 · 等待重新计算")
+                self._hold_daytime_target(zone, report)
                 self._zone_retry_deadlines.append(now + timedelta(seconds=1))
                 continue
             if not self.companion.allow_restore(zone, now):

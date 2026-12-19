@@ -1966,6 +1966,10 @@ def test_weather_preview_only_shows_the_rooms_own_suggestion() -> None:
         "reason": "持续强光",
         "tomorrow": {"base": 21, "backup": True},
     }
+    coordinator.daytime_status["zones"]["living_room"].update(
+        before_restore=21, target=22, reason="提前恢复下一时段"
+    )
+    assert entity.extra_state_attributes["daytime"]["before_restore"] == 21
     assert entity.native_value == 21.5
 
 

@@ -160,12 +160,12 @@ class Setup:
         await asyncio.gather(*self.tasks)
 
     def decide(self, indoor=20.5, *, zid="a", request=True, sun=True, step=0.5, skip=None):
-        self.entities[self.zones[zid].entity_id] = SimpleNamespace(last_reported=self.now)
         return self.engine.decide(
             zid,
             self.now,
             self.schedule,
             indoor=indoor,
+            reported_at=self.now,
             request=request,
             sun_exposed=sun,
             step=step,
@@ -329,6 +329,7 @@ async def test_forecast_latch_restart_config_change_and_early_return():
     s = Setup(rows(10, "rainy"))
     await s.load()
     assert s.decide()["target"] == 21.5
+    assert "before_restore" not in s.decide()
     saved = s.engine.dump()
     s.rows[PRIMARY] = rows(14)
     await s.load(70)
@@ -336,7 +337,9 @@ async def test_forecast_latch_restart_config_change_and_early_return():
     s.engine = DaytimeHeating(s, s.config)
     s.engine.restore(saved)
     await s.load(360)
-    assert s.decide()["target"] == 22
+    decision = s.decide()
+    assert decision["before_restore"] == 21.5
+    assert decision["target"] == 22
     s = Setup(rows(10, "rainy"), early_restore=False)
     s.engine.restore(saved)
     await s.load(360)

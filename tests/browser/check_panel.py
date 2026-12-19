@@ -538,6 +538,111 @@ def advisor_sample(data):
     return report
 
 
+def check_room_cards(page: Page, directory: Path | None, name: str) -> None:
+    """Keep the schedule, weather suggestion, active target and readback distinct."""
+    data = fixture(
+        [
+            ("living_room", "客厅地暖", 22, 20, True, 43.9, 0),
+            ("master_bedroom", "主卧地暖", 22, 20, True, 37.1, 0),
+            ("bedroom", "次卧地暖", 22, 18, True, 5.1, 0),
+        ]
+    )
+    states = data["states"]
+    states[HEATING]["attributes"]["heating_controls"] = {
+        "entry_id": "test-entry",
+        "revision": "three-on",
+        "phase": "idle",
+        "message": "",
+        "on": True,
+        "restore_count": 3,
+        "total_count": 3,
+    }
+    report = advisor_fixture(data)
+    for key, room in report["rooms"].items():
+        room.update(plan=19, label="暂时偏冷")
+        states[f"sensor.cp_{key}_setpoint_source"]["state"] = "daytime"
+        states[f"sensor.cp_{key}_effective_setpoint"]["attributes"].update(
+            zone_id=key,
+            source="daytime",
+            unit_of_measurement="°C",
+            daytime={
+                "mode": "auto",
+                "applied": True,
+                "slot": "09:00",
+                "end": "17:00",
+                "schedule": 19,
+                "base": 21,
+                "before_restore": 21.5,
+                "target": 22,
+                "effective": 22,
+                "reason": "室温保护 · 提前恢复下一时段",
+            },
+        )
+    render(page, data, report)
+    group = page.locator(".rooms")
+    cards = group.locator(".room")
+    expect(cards.locator("h2")).to_have_text(["客厅地暖", "主卧地暖", "次卧地暖"])
+    expect(cards.locator("[role=switch][aria-checked=true]")).to_have_count(3)
+    expect(cards.locator(".room-request")).to_have_text(["请求供暖"] * 3)
+    expect(cards.locator(".room-comfort")).to_have_text(["暂时偏冷"] * 3)
+    expect(cards.locator(".room-reason")).to_have_text(["提前恢复"] * 3)
+    expect(cards.locator("details[open]")).to_have_count(0)
+    for index, indoor in enumerate(["20°C", "20°C", "18°C"]):
+        cols = cards.nth(index).locator(".room-temperatures button")
+        expect(cols.locator("small")).to_have_text(["实际室温", "当前目标", "温控设定"])
+        expect(cols.locator("b")).to_have_text([indoor, "22°C", "22°C"])
+        expect(cols.nth(1).locator("b")).to_have_css("color", "rgb(194, 89, 14)")
+    assert "19°C" not in group.inner_text()
+    check_layout(page)
+    sizes = cards.evaluate_all("els => els.map(el => [el.offsetTop, el.offsetHeight])")
+    assert len({top for top, _ in sizes}) == (3 if name == "mobile" else 1), sizes
+    if name == "mobile":
+        assert max(height for _, height in sizes) <= 160, sizes
+    if directory:
+        directory.mkdir(parents=True, exist_ok=True)
+        group.screenshot(path=directory / f"rooms-{name}.png")
+
+    living = cards.first
+    summary = living.locator("summary")
+    summary.press("Enter")
+    expect(living.locator("details")).to_have_attribute("open", "")
+    plan = living.locator(".room-plan")
+    expect(plan).to_have_text("原始日程 19°C → 天气调温 21.5°C → 提前恢复 22°C")
+    expect(plan).to_have_attribute("data-entity", "sensor.cp_living_room_setpoint_source")
+    check_layout(page)
+    if directory:
+        living.screenshot(path=directory / f"room-expanded-{name}.png")
+
+    # A preview may differ from both the active target and the thermostat's setting.
+    effective = states["sensor.cp_living_room_effective_setpoint"]
+    daytime = effective["attributes"]["daytime"]
+    effective.update(state="19")
+    effective["attributes"]["source"] = "schedule"
+    states["sensor.cp_living_room_setpoint_source"]["state"] = "schedule"
+    daytime.update(mode="preview", applied=False, target=21.5, effective=19, reason="按预报调温")
+    render(page, data, report)
+    values = living.locator(".room-temperatures b")
+    expect(values).to_have_text(["20°C", "19°C", "22°C"])
+    expect(living.locator("details")).to_contain_text("预览")
+    expect(living.locator(".room-reason")).not_to_contain_text("提前恢复")
+    expect(plan).to_have_text("原始日程 19°C")
+
+    # HA converts the temperature-class sensor state to the selected display unit.
+    effective.update(state="70.7")
+    effective["attributes"].update(source="manual", unit_of_measurement="°F")
+    states["sensor.cp_living_room_setpoint_source"]["state"] = "manual"
+    daytime.update(mode="auto", target=None, effective=21.5, reason="手动调温优先")
+    render(page, data, report)
+    expect(living.locator(".room-reason")).to_contain_text("手动")
+    expect(values).to_have_text(["20°C", "21.5°C", "22°C"])
+    summary.press("Enter")
+    for unavailable in ("unknown", "unavailable"):
+        effective["state"] = unavailable
+        render(page, data, report)
+        expect(values).to_have_text(["20°C", "—", "22°C"])
+    render(page, fixture())
+
+
 def check_expired_rooms(page: Page, directory: Path | None, name: str) -> None:
     data = fixture(
         [
@@ -567,18 +672,21 @@ def check_expired_rooms(page: Page, directory: Path | None, name: str) -> None:
     zones = page.locator(".zone")
     for index in range(3):
         card = cards.nth(index)
-        expect(card.locator(".tile b")).to_have_text(
-            ["20.0°C" if index < 2 else "—", "18.5°C", "待确认", "22.0°C"]
+        expect(card.locator(".room-temperatures b")).to_have_text(
+            ["18.5°C", "22°C", "20°C" if index < 2 else "—"]
         )
-        expect(card.locator(".tile").nth(1)).to_contain_text("上次室温")
+        expect(card.locator(".room-temperatures small").first).to_have_text("上次室温")
+        expect(card.locator(".room-comfort")).to_have_text("待确认")
+        expect(card.locator(".room-request")).to_have_text("请求待确认")
         for area in (zones.nth(index), card):
             expect(area).to_contain_text("2026/12/12 00:02")
             expect(area).to_contain_text("已过期")
-    expect(cards.first.locator(".tile").first).to_contain_text("上次设定")
+    expect(cards.first.locator(".room-temperatures small").last).to_have_text("上次设定")
     expect(zones.first).to_contain_text("上次设定 20.0°C")
     check_layout(page)
     save_preview(page, directory, f"expired-{name}")
     cards.first.locator("summary").click()
+    assert cards.first.inner_text().count("2026/12/12 00:02") == 1
     analysis = page.locator("details.card")
     analysis.locator("summary").first.click()
     for area in (cards.first.locator("details"), analysis):
@@ -595,9 +703,12 @@ def check_expired_rooms(page: Page, directory: Path | None, name: str) -> None:
         last_reading={"reported_at": "2026-12-11T16:02:00Z", "current": 18.5},
     )
     render(page, data, report)
-    expect(cards.first.locator(".tile b")).to_have_text(["22.0°C", "18.5°C", "待确认", "22.0°C"])
-    expect(cards.first.locator('.tile[class*="comfort-"]')).to_have_count(0)
-    expect(cards.first.locator(".tile").nth(1)).to_have_attribute("data-entity", source)
+    temperatures = cards.first.locator(".room-temperatures")
+    expect(temperatures.locator("b")).to_have_text(["18.5°C", "22°C", "22°C"])
+    expect(cards.first.locator(".room-comfort")).to_have_text("待确认")
+    expect(cards.first.locator(".comfort-ok, .comfort-hot, .comfort-cold")).to_have_count(0)
+    expect(temperatures.locator("button").first).to_have_attribute("data-entity", source)
+    expect(cards.first.locator(".room-request")).to_have_text("请求供暖")
     expect(cards.first).to_contain_text("室温上报")
     expect(zones.first).to_contain_text("请求供暖")
     living.update(
@@ -609,7 +720,9 @@ def check_expired_rooms(page: Page, directory: Path | None, name: str) -> None:
         advice="请先检查请求信号。",
     )
     render(page, data, report)
-    expect(cards.first.locator(".tile b")).to_have_text(["22.0°C", "19.5°C", "暂时偏冷", "22.0°C"])
+    expect(temperatures.locator("b")).to_have_text(["19.5°C", "22°C", "22°C"])
+    expect(cards.first.locator(".room-comfort")).to_have_text("暂时偏冷")
+    expect(cards.first.locator(".room-request")).to_have_text("请求待确认")
     expect(zones.first).to_contain_text("请求待确认")
     expect(cards.first).not_to_contain_text("已过期")
     for key, status, label, current in (
@@ -625,19 +738,20 @@ def check_expired_rooms(page: Page, directory: Path | None, name: str) -> None:
     ):
         render(page, {**data, "themes": {"darkMode": dark}}, report)
         for index, color in enumerate(colors):
-            expect(cards.nth(index).locator(".tile b").nth(2)).to_have_css("color", color)
-            expect(cards.nth(index).locator(".tile .icon").nth(2)).to_have_css("color", color)
+            comfort = cards.nth(index).locator("summary .room-comfort")
+            expect(comfort).to_have_css("color", color)
+            expect(comfort.locator("svg")).to_have_css("color", color)
             expect(zones.nth(index).locator("small span")).to_have_css("color", color)
         water = page.locator(".probes .supply-temp,.probes .return-temp").evaluate_all(
             "els => els.map(el => getComputedStyle(el).color)"
         )
         assert len(water) == 2 and not set(colors).intersection(water)
-        expect(cards.first.locator("details .comfort-cold")).to_have_css("color", colors[0])
+        expect(cards.first.locator("details p .comfort-cold")).to_have_css("color", colors[0])
         expect(analysis.locator(".comfort-hot")).to_have_css("color", colors[2])
         expect(zones.first).to_contain_text("请求待确认")
     render(page, data)
     expect(page.locator("main:not(.settings)")).not_to_contain_text("上次室温")
-    expect(cards.first.locator(".tile").nth(1)).to_contain_text("19.0°C")
+    expect(temperatures.locator("b").first).to_have_text("19°C")
     cards.first.locator("summary").click()
     analysis.locator("summary").first.click()
 
@@ -660,13 +774,19 @@ def check_advisor(page: Page, directory: Path | None, name: str) -> None:
     expect(page.locator(".zone").first).to_contain_text("19.0°C")
     expect(page.locator(".badge").first).to_have_text("已达标")
     living = page.locator(".room").first
-    for fact in ("温控器设定", "计划目标", "22.0°C", "19.0°C", "已达标", "按控制计算目标"):
-        expect(living).to_contain_text(fact)
+    expect(living.locator(".room-temperatures b")).to_have_text(["19°C", "22°C", "19°C"])
+    expect(living.locator(".room-comfort")).to_have_text("已达标")
+    expect(living.locator(".room-request")).to_have_text("暂无请求")
+    expect(living).not_to_contain_text("达标率")
     living.locator("summary").press("Enter")
+    expect(living).to_contain_text("原始日程")
+    expect(living).to_contain_text("温控器设定 19.0°C")
     expect(living).to_contain_text("对照温控器设定")
     expect(page.locator(".advisor")).to_contain_text("先检查主卧温控器")
     analysis = page.locator("details.card")
     analysis.locator("summary").first.click()
+    expect(analysis).to_contain_text("按控制计算目标")
+    expect(analysis.locator(".room-stat").filter(has_text="客厅地暖")).to_contain_text("96.2%")
     analysis.get_by_text("为什么", exact=True).press("Enter")
     analysis.get_by_text("每日汇总", exact=True).click()
     analysis.get_by_text("近 24 小时请求组合", exact=True).click()
@@ -712,6 +832,9 @@ def check_advisor(page: Page, directory: Path | None, name: str) -> None:
     expect(page.locator(".daily-row").first).to_contain_text("缺少日界读数")
     expect(page.locator(".badge").first).to_have_text("待确认")
     expect(living).not_to_contain_text("96.2%")
+    expect(analysis.locator(".room-stat")).to_have_count(1)
+    expect(analysis.locator(".room-stat")).to_contain_text("主卧地暖")
+    expect(analysis).not_to_contain_text("96.2%")
     expect(analysis).not_to_contain_text("客厅地暖、主卧地暖")
     expect(analysis).to_contain_text("回路未核实")
     expect(page.locator(".chart rect")).to_have_count(0)
@@ -1156,6 +1279,8 @@ def check_hardening(page: Page) -> None:
     render(page, data)
     expect(page.locator(".badge")).to_have_text(["已关闭", "暂无请求"])
     expect(page.locator(".room").first).to_contain_text("已关闭")
+    expect(page.locator(".room").first.locator(".room-temperatures b").nth(1)).to_have_text("—")
+    expect(page.locator(".room-request")).to_have_text(["已关闭", "暂无请求"])
     expect(page.locator(".room").last).to_contain_text("低于目标·暂无请求")
     expect(page.locator(".room .good")).to_have_count(0)
     expect(page.locator(".supply b")).to_have_text("40.5°C")
@@ -1210,10 +1335,19 @@ def check_panel(page: Page, directory: Path | None, name: str) -> None:
     expect(rooms).to_have_count(2)
     living = rooms.filter(has_text="客厅地暖")
     bedroom = rooms.filter(has_text="主卧地暖")
-    expect(living).to_contain_text("96.2%")
-    expect(bedroom).to_contain_text("98.1%")
-    expect(living.locator(".minutes.hot")).to_contain_text("8")
-    expect(bedroom.locator(".minutes:not(.hot)")).to_contain_text("0")
+    expect(rooms.filter(has_text="达标率")).to_have_count(0)
+    expect(rooms.locator(".minutes")).to_have_count(0)
+    analysis = page.locator("details.card")
+    analysis.locator(":scope > summary").click()
+    stats = analysis.locator("button.room-stat")
+    expect(stats).to_have_count(2)
+    living_stats = stats.filter(has_text="客厅地暖")
+    bedroom_stats = stats.filter(has_text="主卧地暖")
+    expect(living_stats).to_contain_text("96.2%")
+    expect(bedroom_stats).to_contain_text("98.1%")
+    expect(living_stats.locator(".minutes.hot")).to_contain_text("8")
+    expect(bedroom_stats.locator(".minutes:not(.hot)")).to_contain_text("0")
+    expect(living_stats).to_have_attribute("data-entity", "sensor.cp_living_room_comfort_verdict")
     expect(page.locator(".badge.heat")).to_have_text("请求供暖")
     expect(page.locator(".headline h3")).to_contain_text("客厅请求供暖")
     assert "请求供暖" in page.locator(".zone").first.get_attribute("title")
@@ -1224,12 +1358,15 @@ def check_panel(page: Page, directory: Path | None, name: str) -> None:
     expect(page.locator(".timeline")).to_contain_text("08:16")
     expect(page.locator(".badge.heat")).to_have_css("color", "rgb(194, 89, 14)")
     expect(page.locator(".badge.ok")).to_have_css("color", "rgb(23, 120, 80)")
-    expect(living.locator(".minutes.hot")).to_have_css("color", "rgb(194, 89, 14)")
-    expect(bedroom.locator(".minutes")).to_have_css("color", "rgb(93, 105, 120)")
+    expect(living_stats.locator(".minutes.hot")).to_have_css("color", "rgb(194, 89, 14)")
+    expect(bedroom_stats.locator(".minutes")).to_have_css("color", "rgb(93, 105, 120)")
+    check_layout(page)
+    analysis.locator(":scope > summary").click()
     expect(page.locator(".overview .tile.active b")).to_have_css("color", "rgb(194, 89, 14)")
     expect(page.locator(".overview .icon.good")).to_have_css("color", "rgb(29, 143, 96)")
-    expect(living.locator(".icon.good")).to_be_visible()
-    expect(bedroom.locator(".icon.good")).to_be_visible()
+    for card in (living, bedroom):
+        expect(card.locator(".room-comfort svg")).to_be_visible()
+        expect(card.locator(".room-comfort")).to_have_css("color", "rgb(23, 120, 80)")
     for value in ("39.2", "33.1", "6.1"):
         expect(page.locator(".probes")).to_contain_text(value)
     check_layout(page)
@@ -1292,7 +1429,8 @@ def check_panel(page: Page, directory: Path | None, name: str) -> None:
     expect(page.locator(".timeline .event")).to_have_count(10)
     expect(page.locator(".event.ignition")).to_have_count(1)
     expect(living).to_contain_text("22.4")
-    expect(living.locator(".minutes.hot")).to_have_count(0)
+    expect(living_stats.locator(".minutes.hot")).to_have_count(0)
+    expect(living_stats.locator(".minutes")).to_contain_text("0")
     expect(page.locator(".badge.heat")).to_have_count(0)
 
     new_room = ("study", "书房地暖", 20.0, 20.1, False, 99.0, 0)
@@ -1320,6 +1458,7 @@ def check_panel(page: Page, directory: Path | None, name: str) -> None:
     expect(page.locator(".overview")).not_to_contain_text("采暖中")
     expect(page.locator(".timeline").filter(has_text="采暖点火")).to_have_count(0)
     expect(rooms.filter(has_text="96.2%")).to_have_count(0)
+    expect(stats).to_have_count(0)
     expect(page.locator(".probes").filter(has_text="39.2")).to_have_count(0)
     check_layout(page)
 
@@ -2609,6 +2748,7 @@ def main() -> None:
             )
             page.on("pageerror", lambda error, errors=errors: errors.append(str(error)))
             mount(page)
+            check_room_cards(page, args.preview_dir, name)
             check_expired_rooms(page, args.preview_dir, name)
             check_advisor(page, args.preview_dir, name)
             check_burn_history(page)
