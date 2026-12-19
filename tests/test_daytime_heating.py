@@ -201,6 +201,25 @@ async def test_matrix_and_separate_tomorrow_preview(temp, weather, base):
     s.async_request_refresh.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "preset,cloudy,sunny,cold_floor",
+    [("eco", 20, 19, 20.5), ("balanced", 21, 19, 21), ("comfort", 21.5, 20, 21.5)],
+)
+async def test_preferences_apply_to_today_tomorrow_and_cold_floor(
+    preset, cloudy, sunny, cold_floor
+):
+    s = Setup([*rows(11, "partlycloudy"), *rows(14, "sunny", start=NOW + DAY)], preset=preset)
+    await s.load(outdoor=15)
+    result = s.decide(indoor=21)
+    assert result["target"] == result["base"] == cloudy
+    assert result["tomorrow"]["base"] == sunny
+    s = Setup(rows(14, "sunny"), preset=preset)
+    await s.load(outdoor=6)
+    result = s.decide(indoor=21)
+    assert result["base"] == sunny
+    assert result["target"] == result["cold_floor"] == cold_floor
+
+
 async def test_no_fetch_off_and_no_control_on_missing_weather():
     s = Setup(mode="off")
     await s.load()

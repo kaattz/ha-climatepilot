@@ -50,13 +50,39 @@ def enable():
 def test_preset_values_and_custom_matrix():
     balanced = matrix_for(DEFAULT_DAYTIME)
     assert balanced == [[19, 19, 20], [19, 20, 20.5], [20, 21, 21.5], [21, 21.5, 22], [22, 22, 22]]
-    for preset, delta in (("eco", -0.5), ("comfort", 0.5)):
-        assert matrix_for({"preset": preset}) == [
-            [max(19, min(22, cell + delta)) for cell in row] for row in balanced
-        ]
+    eco = matrix_for({"preset": "eco"})
+    comfort = matrix_for({"preset": "comfort"})
+    assert eco == [
+        [19, 19, 19.5],
+        [19, 19.5, 20],
+        [19.5, 20, 21],
+        [20.5, 21, 21.5],
+        [21.5, 21.5, 22],
+    ]
+    assert comfort == [
+        [19.5, 20, 20.5],
+        [20, 20.5, 21],
+        [20.5, 21.5, 22],
+        [21.5, 22, 22],
+        [22, 22, 22],
+    ]
+    for low, mid, high in zip(eco, balanced, comfort, strict=True):
+        assert all(19 <= a <= b <= c <= 22 for a, b, c in zip(low, mid, high, strict=True))
     balanced[0][0] = 18.5
     assert matrix_for({"preset": "custom", "matrix": balanced})[0][0] == 18.5
     assert matrix_for(DEFAULT_DAYTIME)[0][0] == 19
+
+
+@pytest.mark.parametrize("preset", ["eco", "balanced", "comfort"])
+def test_builtin_preset_is_a_valid_independent_custom_seed(hass, config, enable, preset):
+    enable["daytime"]["preset"] = preset
+    updated = apply_settings(hass, config, enable)
+    table = matrix_for(updated["daytime"])
+    custom = apply_settings(hass, updated, {"daytime": {"preset": "custom", "matrix": table}})
+    assert custom["weather_curve"] == updated["weather_curve"] == config["weather_curve"]
+    assert custom["daytime"] == {**updated["daytime"], "preset": "custom", "matrix": table}
+    table[0][0] = 10
+    assert matrix_for(updated["daytime"]) == custom["daytime"]["matrix"]
 
 
 def test_preserves_old_settings_and_isolates_boiler_and_reminder(hass, config, enable):

@@ -1335,9 +1335,12 @@ const degree = n => format(n, "°C");
 const hasWeather = zone => /@weather\b/.test(zone.slots);
 
 function presetMatrix(pref) {
-  const delta = {eco:-.5, balanced:0, comfort:.5}[pref];
-  return [[19,19,20],[19,20,20.5],[20,21,21.5],[21,21.5,22],[22,22,22]]
-    .map(row => row.map(t => Math.max(19, Math.min(22, t + delta))));
+  // A new table for the first custom draft. check_panel compares every cell with matrix_for.
+  return {
+    eco:      [[19,19,19.5],[19,19.5,20],[19.5,20,21],[20.5,21,21.5],[21.5,21.5,22]],
+    balanced: [[19,19,20],[19,20,20.5],[20,21,21.5],[21,21.5,22],[22,22,22]],
+    comfort:  [[19.5,20,20.5],[20,20.5,21],[20.5,21.5,22],[21.5,22,22],[22,22,22]],
+  }[pref];
 }
 
 function segments(title, values, selected, attribute, style = "") {
@@ -1438,6 +1441,7 @@ function dayReport(hass, settings, saved, readings) {
 
 function daytimeFields(hass, settings, saved, readings) {
   const d = settings.daytime;
+  const preset = presetMatrix(d.preset);
   const report = dayReport(hass, settings, saved, readings);
   const bind = (key,title,domain) => {
     const options = bindingOptions(hass, d, key, domain);
@@ -1469,8 +1473,8 @@ function daytimeFields(hass, settings, saved, readings) {
         </div></details>
       </div>
       <div><h3>温度偏好</h3>${segments("温度偏好",dayPreferences,d.preset,"pref")}
-        ${d.preset === "custom" ? matrixFields(d.matrix,report.fc) : ""}
-        <p class="day-help">以均衡为基准，节能降低 0.5°C，舒适提高 0.5°C。预设范围为 19–22°C。自定义可以逐格调整。</p>
+        ${d.preset === "custom" ? matrixFields(d.matrix,report.fc) : `
+          <p class="day-help">以${dayPreferences[d.preset]}为例，预报均温 6°C 且晴时，基础目标为 ${degree(preset[3][0])}，10°C 且阴雨时为 ${degree(preset[2][2])}。室温和光照还会影响最终建议。</p>`}
         <div class="day-rooms">${report.table}</div>
         ${numeric("protection","室温保护线（°C）",5,35,.5)}
       </div>

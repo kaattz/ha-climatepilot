@@ -9,6 +9,7 @@ fixtures and all network traffic is blocked.
 
 import argparse
 import json
+import runpy
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -2255,9 +2256,23 @@ def check_strategy(page: Page, directory: Path | None, name: str) -> None:
     save_preview(page, directory, f"daytime-dark-{name}")
     data["themes"] = {"darkMode": False}
     render(page, data)
-    page.locator('[data-pref="comfort"]').click()
-    page.locator('[data-pref="custom"]').click()
-    expect(page.locator("[data-cell]")).to_have_count(15)
+    # Compare all first-use custom drafts with the standalone controller tables.
+    matrix_for = runpy.run_path(str(PANEL.parents[1] / "daytime_settings.py"))["matrix_for"]
+    for pref in ("eco", "balanced", "comfort"):
+        page.locator(f'[data-pref="{pref}"]').click()
+        expected = matrix_for({"preset": pref})
+        expect(page.locator("[data-cell]")).to_have_count(0)
+        example = page.locator(".day-grid .day-help").last
+        expect(example).to_contain_text(f"基础目标为 {expected[3][0]}°C")
+        expect(example).to_contain_text(f"阴雨时为 {expected[2][2]}°C")
+        page.locator('[data-pref="custom"]').click()
+        cells = page.locator("[data-cell]")
+        expect(cells).to_have_count(15)
+        assert cells.evaluate_all("els => els.map(el => el.valueAsNumber)") == [
+            value for row in expected for value in row
+        ]
+        if pref != "comfort":
+            confirm_click(page, "#reset-defaults", accept=True)
     cell = page.locator('[data-cell="3,0"]')
     expect(cell).to_have_value("21.5")
     cell.fill("21")

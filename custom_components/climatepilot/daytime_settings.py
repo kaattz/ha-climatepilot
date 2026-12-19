@@ -23,9 +23,12 @@ DEFAULT_DAYTIME: dict[str, Any] = {
     "restore_time": "15:00",
 }
 
-# Warmest to coldest. Each row reads sunny, cloudy, overcast/rainy.
-_BALANCED = ((19, 19, 20), (19, 20, 20.5), (20, 21, 21.5), (21, 21.5, 22), (22, 22, 22))
-_OFFSETS = {"eco": -0.5, "balanced": 0.0, "comfort": 0.5}
+# Rows start at 16, 13, 10 and 5 °C, then below 5 °C. Columns are sunny, cloudy, rainy.
+_PRESETS = {
+    "eco": ((19, 19, 19.5), (19, 19.5, 20), (19.5, 20, 21), (20.5, 21, 21.5), (21.5, 21.5, 22)),
+    "balanced": ((19, 19, 20), (19, 20, 20.5), (20, 21, 21.5), (21, 21.5, 22), (22, 22, 22)),
+    "comfort": ((19.5, 20, 20.5), (20, 20.5, 21), (20.5, 21.5, 22), (21.5, 22, 22), (22, 22, 22)),
+}
 
 
 def floor_on_device(value: float, step: float) -> float:
@@ -40,8 +43,7 @@ def matrix_for(config: dict[str, Any]) -> list[list[float]]:
     preset = config.get("preset", "balanced")
     if preset == "custom":
         return deepcopy(config["matrix"])
-    delta = _OFFSETS[preset]
-    return [[max(19, min(22, cell + delta)) for cell in row] for row in _BALANCED]
+    return [list(row) for row in _PRESETS[preset]]
 
 
 def valid_target(value: Any) -> bool:
@@ -73,7 +75,7 @@ def merge_daytime(before: dict[str, Any], submitted: Any) -> dict[str, Any]:
     values = deepcopy({**before, **submitted})
     if values["mode"] not in ("off", "preview", "auto"):
         raise ValueError("天气调温模式无效")
-    if values["preset"] not in (*_OFFSETS, "custom"):
+    if values["preset"] not in (*_PRESETS, "custom"):
         raise ValueError("温度偏好无效")
     if values["matrix"] is not None or values["preset"] == "custom":
         _check_matrix(values["matrix"])
