@@ -24,7 +24,15 @@ def hass():
     }
     states["climate.invalid"] = State("climate.invalid", "off")
     states["climate.broken"] = State("climate.broken", "unavailable")
-    states["sensor.gas"] = State("sensor.gas", "100")
+    states["sensor.gas"] = State(
+        "sensor.gas",
+        "100",
+        {
+            "device_class": "gas",
+            "state_class": "total_increasing",
+            "unit_of_measurement": "m³",
+        },
+    )
     states["sensor.out"] = State("sensor.out", "10", {"device_class": "temperature"})
     registry = {"climate.mine": SimpleNamespace(platform="climatepilot")}
     return SimpleNamespace(

@@ -77,6 +77,13 @@
 - `<verify>` 桌面与手机复现两路待机、无关设备、累计时长、通用信号换选、旧绑定和同绑拦截。运行浏览器回归、Node 语法及 Ruff 检查。
 - `<done>` 对应回路可选，错路和无关项消失，草稿、确认、保存和后端校验保持原语义。
 
+### T7a 全屋燃气表与日表 · REQ-2、3
+
+- `<files>` gas_meter.py、panel_settings.py、settings_schema.py、coordinator.py、sensor.py、advisor_runtime.py、面板脚本、能耗与面板回归、使用说明。
+- `<action>` 选表按计量属性和 utility_meter 配置判断。用累计源维护能耗基线与历史，今日读日表，保留原绑定和权限限制。
+- `<verify>` 对照改名、同名错误类型、水表、月年表、分费率、断线、跨午夜、同源切换及换表。核对传感器与助手今日值、历史、访问权限、面板显示与保存，执行全量测试和浏览器回归。
+- `<done>` 正确的日表可选，累计表底仍可用，切换同源不清空月统计。现场只读核对。
+
 ### T8 房间长时间同值 · REQ-1、5、6
 
 - `<files>` advisor_runtime.py、frontend/climatepilot-panel.js、tests/test_advisor_runtime.py、tests/browser/check_panel.py、docs/DASHBOARD.md。

@@ -137,6 +137,7 @@ from .delta_t_diagnostics import DeltaTDiagnostics, DeltaTReport
 from .diagnostics_engine import KIND_HEATING, BurnerStats
 from .energy_monitor import EnergyMonitor
 from .explain import explain_heat_source, explain_supply, explain_zone
+from .gas_meter import cumulative_source, daily_value
 from .heat_source import (
     BoilerCapabilities,
     HeatSourceConfig,
@@ -264,9 +265,10 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Keeping the raw value means a temporarily missing sensor does not erase
         # the user's configuration.
         self.gas_meter_entity: str | None = options.get(CONF_GAS_METER_ENTITY) or None
+        self._gas_total_entity = cumulative_source(hass, self.gas_meter_entity)
         self.energy_monitor = EnergyMonitor(
             base_c=float(options.get(CONF_DEGREE_DAY_BASE_C, DEFAULT_DEGREE_DAY_BASE_C)),
-            meter_entity=self.gas_meter_entity,
+            meter_entity=self._gas_total_entity,
             outdoor_entity=self.outdoor_entity,
             max_gap_seconds=max(self._audit_interval * 2.0, outdoor_stale_seconds),
         )
@@ -2217,6 +2219,15 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         return bool(self.gas_meter_entity)
 
+    @property
+    def gas_total_entity(self) -> str | None:
+        """Pin one counter per monitor. Pause on helper changes until a reload."""
+        if self.gas_meter_entity != self._gas_total_entity and (
+            cumulative_source(self.hass, self.gas_meter_entity) != self._gas_total_entity
+        ):
+            return None
+        return self._gas_total_entity
+
     def note_energy(self, now: datetime) -> None:
         """Feed one observation to the energy monitor.
 
@@ -2225,8 +2236,8 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         here to a service call.
         """
         gas_total: float | None = None
-        if self.gas_meter_entity:
-            state = self.hass.states.get(self.gas_meter_entity)
+        if source := self.gas_total_entity:
+            state = self.hass.states.get(source)
             # The sentinel check overlaps with the ``float`` below and a test
             # cannot currently tell them apart: ``float`` already rejects the
             # strings "unavailable" and "unknown", so deleting this line changes no
@@ -2246,7 +2257,19 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def energy_snapshot(self) -> dict[str, Any]:
         """Current gas and degree-day readings, for the sensor platform."""
-        return self.energy_monitor.snapshot(self._now())
+        now = self._now()
+        snapshot = self.energy_monitor.snapshot(now)
+        if self.gas_meter_entity and self.gas_meter_entity != self._gas_total_entity:
+            snapshot["gas_today"] = self.daily_gas_value(now)
+            if not self.gas_total_entity:
+                snapshot["gas_this_month"] = snapshot["gas_per_degree_day"] = None
+        return snapshot
+
+    def daily_gas_value(self, now: datetime) -> float | None:
+        """Don't mix today's reading with history after a helper has been rebound."""
+        if not self.gas_total_entity or not self.gas_meter_entity:
+            return None
+        return daily_value(self.hass.states.get(self.gas_meter_entity), now)
 
     @property
     def gas_meter_available(self) -> bool:
@@ -2259,6 +2282,8 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         if not self.gas_meter_entity:
             return False
+        if self.gas_meter_entity != self.gas_total_entity:
+            return self.daily_gas_value(self._now()) is not None
         state = self.hass.states.get(self.gas_meter_entity)
         return state is not None and state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
 
@@ -2649,6 +2674,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.return_probe_entity = options.get(CONF_RETURN_TEMP_ENTITY)
         self.supply_probe_entity = options.get(CONF_SUPPLY_PROBE_ENTITY)
         self.gas_meter_entity = options.get(CONF_GAS_METER_ENTITY) or None
+        self._gas_total_entity = cumulative_source(self.hass, self.gas_meter_entity)
         self.control_mode = options.get(CONF_CONTROL_MODE, self.control_mode)
         previous_weather = self.weather.snapshot()
         self.weather = self._build_weather(options)
@@ -2674,7 +2700,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         self.energy_monitor = EnergyMonitor(
             base_c=float(options.get(CONF_DEGREE_DAY_BASE_C, DEFAULT_DEGREE_DAY_BASE_C)),
-            meter_entity=self.gas_meter_entity,
+            meter_entity=self._gas_total_entity,
             outdoor_entity=self.outdoor_entity,
             max_gap_seconds=max(self._audit_interval * 2.0, outdoor_stale_seconds),
         )

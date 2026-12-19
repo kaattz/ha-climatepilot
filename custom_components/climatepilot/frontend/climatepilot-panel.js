@@ -1258,7 +1258,7 @@ const hints = {
   short_cycle_seconds:"单次燃烧短于此时长计一次，排除已识别的生活热水。",
   startup_grace:"启动或重载后，等待设备就绪再恢复正常控制。",
   periodic_audit:"即使没有状态变化，也按此间隔复查并协调设备。",
-  gas_meter_entity:"可选全屋累计用气量，可能包含生活热水和烹饪。",
+  gas_meter_entity:"选每日用量时，今日直接读取日表，月统计和历史趋势使用关联的累计表。全屋用气可能包含生活热水和烹饪。",
   degree_day_base_c:"室外温度低于此值时，按温差累计采暖度日。",
 };
 const hint = key => `<small class="hint">${hints[key]}</small>`;
@@ -1297,29 +1297,26 @@ function burnerCandidate(key, name, attrs) {
   return true;
 }
 
-function gasMeterCandidate(name, attrs) {
-  if (!/^m[³3]$/i.test(attrs.unit_of_measurement) || attrs.state_class === "measurement") return false;
-  // Period totals can use the same gas class and unit as the cumulative meter.
-  if (/[今昨]日|[本上每今去][天日周月年]|\b(today|yesterday|hourly|daily|weekly|monthly|yearly|annual|day|week|month|year)\b/.test(name)) return false;
-  return attrs.device_class ? attrs.device_class === "gas" : /燃气|天然气|煤气|用气量|\bgas\b/.test(name);
-}
-
-function bindingOptions(hass, data, key, domain = "sensor", temperature = false) {
+function bindingOptions(hass, data, key, domain = "sensor", temperature = false, meters = {}) {
   const options = {"": domain === "climate" ? "请选择实体" : "未绑定"};
   for (const [id, state] of Object.entries(hass.states)) {
     if (!id.startsWith(domain + ".") || hass.entities?.[id]?.platform === "climatepilot" ||
-        id.startsWith(domain + ".cp_")) continue;
+        (key !== "gas_meter_entity" && id.startsWith(domain + ".cp_"))) continue;
     const attrs = state.attributes || {};
     if (temperature && attrs.device_class !== "temperature") continue;
     const hourly = key === "weather_entity" || key === "backup_entity";
     if (domain === "weather" && !(attrs.supported_features & (hourly ? 2 : 1))) continue;
     if (key === "lux_entity" && !/^(lx|lux)$/i.test(attrs.unit_of_measurement || "")) continue;
-    if (otherBurner[key] || key === "gas_meter_entity") {
+    if (otherBurner[key]) {
       const name = (id + " " + (attrs.friendly_name || "")).toLowerCase().replace(/[_-]+/g, " ");
-      if (otherBurner[key] && (id === data[otherBurner[key]] || !burnerCandidate(key, name, attrs))) continue;
-      if (key === "gas_meter_entity" && !gasMeterCandidate(name, attrs)) continue;
+      if (id === data[otherBurner[key]] || !burnerCandidate(key, name, attrs)) continue;
     }
-    options[id] = attrs.friendly_name ? `${attrs.friendly_name} · ${id}` : id;
+    const label = attrs.friendly_name ? `${attrs.friendly_name} · ${id}` : id;
+    if (key === "gas_meter_entity") {
+      // Only the server can verify the utility meter's cycle and parent counter.
+      if (meters[id] === "daily") options[id] = `每日用量 · ${label}`;
+      if (meters[id] === "total") options[id] = `累计表底 · ${label}`;
+    } else options[id] = label;
   }
   const selected = data[key];
   if (selected && !Object.hasOwn(options, selected)) options[selected] = `${selected}（请核对实体）`;
@@ -1673,7 +1670,7 @@ function slotFields(data) {
   </div>`;
 }
 
-function formFields(hass, data, section) {
+function formFields(hass, data, section, meters) {
   function number(key, title, min, max, step = "any", minutes = false) {
     const scale = minutes ? 60 : 1;
     const value = data[key] == null ? "" : minutes ? Number((data[key] / scale).toFixed(6)) : data[key];
@@ -1694,7 +1691,7 @@ function formFields(hass, data, section) {
     </select>${hint(key)}</label>`;
   }
   function binding(key, title, domain = "sensor", temperature = false) {
-    return choice(key, title, bindingOptions(hass, data, key, domain, temperature), domain === "climate");
+    return choice(key, title, bindingOptions(hass, data, key, domain, temperature, meters), domain === "climate");
   }
   switch (section) {
     case "bindings": return [
@@ -1991,7 +1988,7 @@ class ClimatePilotPanel extends HTMLElement {
         <fieldset class="${style[this.section] || "fields"}">
           ${this.section === "daytime" ? daytimeFields(this.ha,this.draft,this.snapshot.settings,this.report?.rooms) :
             this.section === "companion" ? companionFields(this.ha,this.draft,this.snapshot.settings) :
-            formFields(this.ha, this.draft, this.section)}
+            formFields(this.ha, this.draft, this.section, this.snapshot.gas_meters)}
         </fieldset>
         <p role="alert" class="error"></p>
         <div class="actions"><small>保存全部分组后会重新加载采暖配置</small>

@@ -17,6 +17,7 @@ from . import options_flow as form
 from .base import entity_id_for
 from .companion_settings import DEFAULT_COMPANION, check_companion_rooms, merge_companion
 from .daytime_settings import DEFAULT_DAYTIME, merge_daytime
+from .gas_meter import meter_kind
 from .options_flow import burner_confirmed_at as burner_confirmed_at
 
 type Settings = dict[str, Any]
@@ -255,6 +256,8 @@ def apply_settings(hass: HomeAssistant, config: Settings, settings: Settings) ->
         state = hass.states.get(entity)
         if not entity.startswith("sensor.") or state is None:
             raise ValueError(f"找不到传感器 {entity}")
+        if key == c.CONF_GAS_METER_ENTITY and not meter_kind(hass, state):
+            raise ValueError("请选择累计燃气表或由累计燃气表生成的每日用量")
         if key in (*form.BOILER_TEMPERATURE_KEYS, c.CONF_OUTDOOR_TEMP_ENTITY) and (
             state.attributes.get("device_class") != "temperature"
         ):

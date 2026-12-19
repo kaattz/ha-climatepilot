@@ -44,6 +44,12 @@ def settings_fixture():
     return {
         "entry_id": "test-entry",
         "revision": "rev-1",
+        "gas_meters": {
+            "sensor.gas_meter": "total",
+            "sensor.other_gas_meter": "total",
+            "sensor.compteur_b": "daily",
+            "sensor.daily_gas_consumption": "daily",
+        },
         "settings": {
             "boiler_entity": "climate.boiler",
             "burner_state_entity": "sensor.burner",
@@ -140,8 +146,14 @@ def binding_entities():
     values["sensor.vacuum_status"] = state("Standby", friendly_name="扫地机 状态")
     values["sensor.sound_playing_state"] = state("idle", friendly_name="音箱 播放状态")
     values["sensor.water_meter"] = state("22", device_class="water", unit_of_measurement="m³")
-    values["sensor.other_gas_meter"] = state("12", unit_of_measurement="m³")
-    for name, title in (("daily_gas_consumption", "每日用气量"), ("gas_month", "本月燃气")):
+    values["sensor.gas_label_only"] = state("12", unit_of_measurement="m³")
+    for name, title in (
+        ("daily_gas_consumption", "每日用气量"),
+        ("gas_month", "本月燃气"),
+        ("other_gas_meter", "表二"),
+        ("compteur_b", "B"),
+        ("gas_year", "年度用量"),
+    ):
         values[f"sensor.{name}"] = state(
             "12",
             friendly_name=title,
@@ -1884,7 +1896,17 @@ def check_guidance(page: Page, directory: Path | None, name: str) -> None:
         "",
         "sensor.gas_meter",
         "sensor.other_gas_meter",
+        "sensor.daily_gas_consumption",
+        "sensor.compteur_b",
     }
+    meter = field("gas_meter_entity")
+    expect(meter.locator('option[value="sensor.gas_meter"]')).to_contain_text("累计表底")
+    expect(meter.locator('option[value="sensor.compteur_b"]')).to_contain_text("每日用量")
+    meter.select_option("sensor.compteur_b")
+    section("zones")
+    section("energy")
+    expect(meter).to_have_value("sensor.compteur_b")
+    meter.select_option("sensor.gas_meter")
     section("zones")
     expect(hints).to_have_attribute("aria-checked", "true")
     expect(page.locator(".settings")).to_contain_text("每天重复")

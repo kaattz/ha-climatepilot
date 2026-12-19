@@ -17,6 +17,7 @@ from homeassistant.exceptions import HomeAssistantError
 
 from .advisor_api import RoomAccess, public_heating_controls
 from .const import CONF_BOILER_ENTITY, CONF_BURNER_CONFIRMATION, DOMAIN
+from .gas_meter import meter_kind
 from .settings_schema import apply_settings, export_settings
 
 _LOGGER = logging.getLogger(__name__)
@@ -61,10 +62,16 @@ def _config(entry: ConfigEntry) -> dict[str, Any]:
 
 
 def _result(hass: HomeAssistant, entry: ConfigEntry) -> dict[str, Any]:
+    meters = {
+        state.entity_id: kind
+        for state in hass.states.async_all("sensor")
+        if (kind := meter_kind(hass, state))
+    }
     return {
         "entry_id": entry.entry_id,
         "revision": entry.modified_at.isoformat(),
         "settings": export_settings(hass, _config(entry)),
+        **({"gas_meters": meters} if meters else {}),
     }
 
 
@@ -248,6 +255,8 @@ async def async_save_options(
         vol.Required("entry_id"): str,
         vol.Required("revision"): str,
         vol.Required("settings"): dict,
+        # A client may echo GET. Never trust or persist its proposed choices.
+        vol.Optional("gas_meters"): dict,
     }
 )
 @websocket_api.require_admin

@@ -146,6 +146,7 @@ class AdvisorRuntime:
         ids = {
             co.outdoor_entity,
             co.gas_meter_entity,
+            co.gas_total_entity,
             co.burner_entity,
             self.water,
             co.boiler_entity,
@@ -414,7 +415,8 @@ class AdvisorRuntime:
         )
         at = outside.last_updated.astimezone(UTC) if outside else None
         reading = WeatherReading(value, at, c.FEEDBACK_VALID)
-        gas = self._states.get(co.gas_meter_entity)
+        gas_source = co.gas_total_entity
+        gas = self._states.get(gas_source)
         collision = bool(self.water and self.water == co.burner_entity)
 
         def signal(source: str | None, confirmed: bool, since: datetime | None) -> dict:
@@ -435,7 +437,7 @@ class AdvisorRuntime:
             "outdoor": co.weather.valid_outdoor(reading, now.astimezone(UTC)),
             "outdoor_until": at + timedelta(seconds=self._outdoor_age) if at else None,
             "gas": {
-                "source": co.gas_meter_entity,
+                "source": gas_source,
                 "value": _number(gas.state) if gas else None,
                 "unit": gas.attributes.get("unit_of_measurement") if gas else None,
                 "at": gas.last_reported if gas else None,
@@ -497,6 +499,26 @@ class AdvisorRuntime:
             can_advise=can_advise,
         )
         # Only decorate authorized facts after diagnosis. Never extend a sample's lifetime.
+        meter = self.co.gas_meter_entity
+        source = self.co.gas_total_entity
+        if meter and meter != source:
+            for day in result["days"]:
+                if not day["today"] or "gas" not in day:
+                    continue
+                if not source or not can_read(meter) or not can_read(source):
+                    for key in ("gas", "gas_unit", "gas_reason", "gas_at"):
+                        day.pop(key, None)
+                    continue
+                value = self.co.daily_gas_value(now)
+                reading = self.hass.states.get(meter)
+                day.update(
+                    gas=value,
+                    gas_unit="m³",
+                    gas_at=reading.last_reported.isoformat()
+                    if reading and value is not None
+                    else None,
+                    gas_reason="" if value is not None else "每日用量暂不可用",
+                )
         for key, room in result["rooms"].items():
             zone = self.co.zones[key]
             if self.summary.rooms[key].source != zone.entity_id:
