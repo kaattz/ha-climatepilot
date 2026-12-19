@@ -61,7 +61,7 @@ class ClimatePilotSystemThermostat(ClimatePilotEntity, ClimateEntity):
     """System-level heating control and status."""
 
     _attr_translation_key = "system_thermostat"
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_supported_features = (
         ClimateEntityFeature.TARGET_TEMPERATURE | ClimateEntityFeature.PRESET_MODE
     )
@@ -84,7 +84,7 @@ class ClimatePilotSystemThermostat(ClimatePilotEntity, ClimateEntity):
     # State
     # ------------------------------------------------------------------
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         readings = [
             zone.current_temperature
             for zone in self.coordinator.zones.values()
@@ -95,7 +95,7 @@ class ClimatePilotSystemThermostat(ClimatePilotEntity, ClimateEntity):
         return round(sum(readings) / len(readings), 1)
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         targets = [
             zone.effective_setpoint
             for zone in self.coordinator.zones.values()
@@ -104,6 +104,13 @@ class ClimatePilotSystemThermostat(ClimatePilotEntity, ClimateEntity):
         if not targets:
             return None
         return max(targets)
+
+    # Only older HA needs these names. Declaring them on newer releases
+    # triggers deprecation warnings as soon as the platform is imported.
+    if not hasattr(ClimateEntity, "native_temperature_unit"):
+        _attr_temperature_unit = _attr_native_temperature_unit
+        current_temperature = native_current_temperature
+        target_temperature = native_target_temperature
 
     @property
     def hvac_mode(self) -> HVACMode:

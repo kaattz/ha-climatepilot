@@ -214,13 +214,10 @@ class ClimatePilotZoneEntity(ClimatePilotEntity):
         name = zone.name if zone else self._zone_id
         identifier = (DOMAIN, f"{self.coordinator.system_id}_{self._zone_id}")
 
+        # DeviceInfo changed from a TypedDict to a dataclass. Both accept
+        # constructor keywords, including an omitted link for an unknown parent.
+        parent: dict[str, Any] = {}
         if _supports_via_device_id():
-            device_info = DeviceInfo(
-                identifiers={identifier},
-                name=name,
-                manufacturer=MANUFACTURER,
-                model="Heating Zone",
-            )
             # ``config_entry_id`` scopes the lookup so a device owned by another
             # entry cannot be linked by accident; both it and the entry itself
             # are read defensively, because a missing parent must degrade to
@@ -234,16 +231,16 @@ class ClimatePilotZoneEntity(ClimatePilotEntity):
                     entry_id,
                 )
                 if parent_id is not None:
-                    device_info["via_device_id"] = parent_id
-            return device_info
+                    parent["via_device_id"] = parent_id
+        else:
+            parent["via_device"] = (DOMAIN, self.coordinator.system_id)
 
-        # Older Home Assistant: the identifier tuple is still the supported form.
         return DeviceInfo(
             identifiers={identifier},
             name=name,
             manufacturer=MANUFACTURER,
             model="Heating Zone",
-            via_device=(DOMAIN, self.coordinator.system_id),
+            **parent,
         )
 
     @property

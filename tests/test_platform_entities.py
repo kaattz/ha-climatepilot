@@ -30,7 +30,9 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 import yaml
+from homeassistant.components.climate import ClimateEntity
 from homeassistant.components.sensor import SensorDeviceClass
+from homeassistant.const import UnitOfTemperature
 from homeassistant.util import slugify
 
 from custom_components.climatepilot import (
@@ -1718,6 +1720,17 @@ def test_zone_entities_share_parent_device() -> None:
     system_info = ActiveZonesSensor(coordinator).device_info
     zone_info = EffectiveSetpointSensor(coordinator, "living_room").device_info
 
+    if not isinstance(zone_info, dict):
+        # Newer HA reports even read-only mapping access as deprecated.
+        from homeassistant.helpers.typing import Undefined
+
+        assert (DOMAIN, ENTRY_ID) in system_info.identifiers
+        assert (DOMAIN, f"{ENTRY_ID}_living_room") in zone_info.identifiers
+        assert zone_info.name == "客厅"
+        assert getattr(zone_info, "via_device", Undefined) is Undefined
+        assert zone_info.via_device_id is Undefined or isinstance(zone_info.via_device_id, str)
+        return
+
     assert (DOMAIN, ENTRY_ID) in system_info["identifiers"]
     assert (DOMAIN, f"{ENTRY_ID}_living_room") in zone_info["identifiers"]
     assert zone_info["name"] == "客厅"
@@ -1731,6 +1744,25 @@ def test_zone_entities_share_parent_device() -> None:
     else:
         # Older HA: still the identifier tuple.
         assert zone_info["via_device"] == (DOMAIN, ENTRY_ID)
+
+
+@pytest.mark.parametrize("parent_id", ["hub-1", None])
+def test_zone_device_info_accepts_attribute_only_registration(monkeypatch, parent_id):
+    from custom_components.climatepilot import base
+
+    lookup = Mock(return_value=parent_id)
+    monkeypatch.setattr(base, "_supports_via_device_id", lambda: True)
+    monkeypatch.setattr(base, "_parent_device_id", lookup)
+    monkeypatch.setattr(base, "DeviceInfo", SimpleNamespace)
+    zone = EffectiveSetpointSensor(FakeCoordinator(), "living_room")
+    info = zone.device_info
+    lookup.assert_called_once_with(zone.hass, (DOMAIN, ENTRY_ID), ENTRY_ID)
+    assert info.identifiers == {(DOMAIN, f"{ENTRY_ID}_living_room")}
+    assert not hasattr(info, "via_device")
+    if parent_id is None:
+        assert not hasattr(info, "via_device_id")
+    else:
+        assert info.via_device_id == parent_id
 
 
 # ---------------------------------------------------------------------------
@@ -1785,6 +1817,33 @@ def test_heating_entities_share_summaries_and_show_latest_fifteen_events() -> No
     assert controls["phase"] == "error" and "重试" in controls["message"]
     assert coordinator.heating_controls["message"] == "客厅回读失败"
     assert coordinator.timeline[0]["summary"] == "客厅正在要热"
+
+
+def test_whole_home_temperature_api_tracks_live_zones():
+    coordinator = FakeCoordinator()
+    thermostat = ClimatePilotSystemThermostat(coordinator)
+    if hasattr(ClimateEntity, "native_temperature_unit"):
+        deprecated = {"_attr_temperature_unit", "current_temperature", "target_temperature"}
+        assert deprecated.isdisjoint(vars(type(thermostat)))
+        assert thermostat.native_temperature_unit == UnitOfTemperature.CELSIUS
+    else:
+        assert thermostat.temperature_unit == UnitOfTemperature.CELSIUS
+
+    def temperatures():
+        native = (thermostat.native_current_temperature, thermostat.native_target_temperature)
+        if not hasattr(ClimateEntity, "native_temperature_unit"):
+            assert (thermostat.current_temperature, thermostat.target_temperature) == native
+        return native
+
+    living, master, guest = coordinator.zones.values()
+    living.current_temperature, living.effective_setpoint = 20.2, 21.5
+    master.current_temperature, master.effective_setpoint = 21.0, 22.0
+    guest.current_temperature = guest.effective_setpoint = None
+    assert temperatures() == (20.6, 22.0)
+    master.current_temperature = master.effective_setpoint = None
+    assert temperatures() == (20.2, 21.5)
+    living.current_temperature = living.effective_setpoint = None
+    assert temperatures() == (None, None)
 
 
 @pytest.mark.asyncio
