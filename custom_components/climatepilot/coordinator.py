@@ -26,7 +26,7 @@ from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_CALL_SERVICE, EVENT_HOMEASSISTANT_STOP, RESTART_EXIT_CODE
-from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, State, callback
+from homeassistant.core import CALLBACK_TYPE, CoreState, Event, HomeAssistant, State, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.debounce import Debouncer
@@ -35,6 +35,7 @@ from homeassistant.helpers.event import (
     async_track_state_change_event,
     async_track_time_interval,
 )
+from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import TemperatureConverter
@@ -148,6 +149,7 @@ from .heat_source import (
 )
 from .heating_reminder import HeatingReminder, _celsius
 from .heating_switches import ECHO_TIMEOUT, HeatingSwitches
+from .knx_startup import async_read_missing_targets, knx_target_binding
 from .models import (
     AuxLoadConfig,
     Schedule,
@@ -316,6 +318,8 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         self._zone_slot_keys: dict[str, tuple[Any, ...] | None] = {}
         self._started_at: datetime = dt_util.now()
+        self._ha_startup = hass.state in (CoreState.not_running, CoreState.starting)
+        self._knx_read_task: asyncio.Task[None] | None = None
         self._stop_intent: tuple[datetime, bool] | None = None
         self._pending_room_loss = False
         # Rooms awaiting their first action, with the latest mode seen in this boot.
@@ -856,6 +860,8 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         self._unloaded = False
         self._listeners_active = True
+        if self._ha_startup:
+            self._unsubscribers.append(async_at_started(self.hass, self._start_knx_reads))
         self._watch_daylight()
         self._schedule_next_wakeup(self._now())
         key = CONF_HEATING_REMINDER_WEATHER_ENTITY
@@ -869,6 +875,14 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self.reminder.stop()
                     self.reminder = None
                 self.heating_reminder = {"status": "insufficient", "reason": "reminder_unavailable"}
+
+    @callback
+    def _start_knx_reads(self, hass: HomeAssistant) -> None:
+        if self._listeners_active and not hass.is_stopping:
+            self._knx_read_task = hass.async_create_background_task(
+                async_read_missing_targets(self.adapter, self.zones),
+                f"{DOMAIN} KNX startup reads",
+            )
 
     def _start_advisor(self) -> None:
         try:
@@ -893,6 +907,10 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._save_debouncer is not None:
             self._save_debouncer.async_cancel()
         pending = []
+        if self._knx_read_task is not None:
+            self._knx_read_task.cancel()
+            pending.append(asyncio.gather(self._knx_read_task, return_exceptions=True))
+            self._knx_read_task = None
         if self._daytime_unsub:
             self._daytime_unsub()
             self._daytime_unsub = None
@@ -1571,6 +1589,13 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         controls = {key: zone.control_stamp for key, zone in self.zones.items()}
         for zone_id, zone in self.zones.items():
+            # A fixed schedule must not write a target to obtain the missing first echo.
+            if (
+                self._ha_startup
+                and zone.actual_setpoint is None
+                and knx_target_binding(self.hass, zone.entity_id)
+            ):
+                continue
             if (
                 zone_id in self._heating.closing
                 or zone_id in self._daytime_hold
