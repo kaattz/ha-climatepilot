@@ -64,6 +64,26 @@ async def test_panel_writeback_after_exact_weather_echo(hass, forecasts, batched
         stop()
 
 
+@pytest.mark.parametrize("turns", [(21.5,), (20.5, 20, 21, 21.5)])
+async def test_panel_user_return_to_original_target_in_same_batch(hass, forecasts, turns):
+    co = await _weather_write(hass, forecasts)
+    stop = async_track_state_change_event(hass, [LIVING], co._handle_state_event)
+    try:
+        reading(hass, LIVING, at(2.025), temperature=21.5)
+        reading(hass, LIVING, at(2.228), temperature=21)
+        for index, value in enumerate(turns):
+            reading(hass, LIVING, at(3 + index * 0.2), temperature=value)
+        await hass.async_block_till_done()
+        await run_cycle(co, at(6))
+        zone = co.zones[ROOM]
+        assert zone.manual_override.value == zone.actual_setpoint == 21.5
+        assert co.setpoint_source(ROOM) == "manual"
+        await run_cycle(co, at(180))
+        assert room_writes(hass) == [21.5]
+    finally:
+        stop()
+
+
 @pytest.mark.parametrize("change", ["user", "late", "no_echo", "higher", "larger", "subsequent"])
 async def test_manual_input_still_wins_after_automatic_half_degree(hass, forecasts, change):
     co = await _weather_write(hass, forecasts)

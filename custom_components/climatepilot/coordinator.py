@@ -339,8 +339,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Heating switches can resync rooms after an immediate mode echo.
         # Writes must use the same read that fed arbitration, including that resync.
         self._room_reads: dict[str, ClimateSnapshot] = {}
-        # A manual change can share a refresh with the first target or a write echo.
-        self._setpoint_events: dict[str, deque[State]] = {}
+        self._setpoint_events: dict[str, list[State]] = {}
         self._loaded = False
         self._supply_dirty = False
         self._revoke_failures = 0
@@ -977,7 +976,12 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     for z in self.zones.values()
                 )
             ):
-                self._setpoint_events.setdefault(entity, deque(maxlen=2)).append(state)
+                # Keep the echo and panel writeback, then the last two turns
+                # of the dial. The user can turn back to the original target.
+                changes = self._setpoint_events.setdefault(entity, [])
+                if len(changes) == 4:
+                    del changes[2]
+                changes.append(state)
             if (state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN)) and any(
                 entity in (zone.entity_id, zone.hvac_action_entity) for zone in self.zones.values()
             ):
