@@ -186,6 +186,9 @@ async def hass(tmp_path):
 
     if get_internal_store_manager is not None:
         await get_internal_store_manager(instance).async_initialize()
+    # Newer registries wait for config entries to finish loading. This
+    # fixture loads them sequentially rather than in parallel like HA.
+    await instance.config_entries.async_initialize()
 
     async def _load(module) -> None:
         """Load a registry, tolerating both old and new signatures."""

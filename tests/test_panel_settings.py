@@ -28,6 +28,10 @@ HEATING = "climatepilot/heating/set"
 class Client:
     def __init__(self, hass, *, admin=True):
         self.responses = asyncio.Queue()
+        # Newer HA requires the remote address even for an in-process client.
+        connection_options = (
+            {"remote": None} if hasattr(websocket_api.ActiveConnection, "remote") else {}
+        )
         self.connection = websocket_api.ActiveConnection(
             Mock(),
             hass,
@@ -39,6 +43,7 @@ class Client:
                 permissions=SimpleNamespace(check_entity=lambda *_: True),
             ),
             SimpleNamespace(id="token"),
+            **connection_options,
         )
 
     def send(self, command, **data):
