@@ -322,6 +322,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._ha_startup = hass.state in (CoreState.not_running, CoreState.starting)
         self._knx_read_task: asyncio.Task[None] | None = None
         self._stop_intent: tuple[datetime, bool] | None = None
+        self._restart_shutdown_at: datetime | None = None
         self._pending_room_loss = False
         # Rooms awaiting their first action, with the latest mode seen in this boot.
         self._restart_waiting: dict[str, str | None] = {}
@@ -937,8 +938,14 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "safe_mode"
         )
         self._stop_intent = self._now(), restart
+        if not restart:
+            self._restart_shutdown_at = None
 
     def _normal_restart(self) -> bool:
+        # HA clears is_stopping before CLOSE. Only this process's confirmed
+        # STOP distinguishes the last queued refresh from a cold startup.
+        if self._restart_shutdown_at is not None:
+            return not self.hass.is_running
         # A service call alone may fail configuration validation.
         if not self.hass.is_stopping:
             return False
@@ -968,8 +975,11 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _async_save_for_restart(self, _event: Event) -> None:
         """Include commands newer than the last debounced save in HA's final write."""
-        if not self._normal_restart():
+        if self._restart_shutdown_at is not None or not self._normal_restart():
             return
+        # Record only the restart before waiting for the lock. Each refresh
+        # and save must still check ownership, pending stops and prior loss.
+        self._restart_shutdown_at = self._now()
         async with self.cycle_lock:
             if self._loaded and not self._unloaded:
                 await self._async_save_state()
@@ -978,7 +988,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _handle_state_event(self, event: Event) -> None:
         """Schedule a debounced control refresh via DataUpdateCoordinator."""
         # A real outage can be queued behind the cycle lock before HA stops.
-        if not self.hass.is_stopping:
+        if not self.hass.is_stopping and not self._normal_restart():
             entity = event.data["entity_id"]
             state = event.data.get("new_state")
             if self.daytime and entity == self.outdoor_entity:
@@ -2643,7 +2653,7 @@ class ClimatePilotCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if companion := self.companion.engine.dump():
             payload["companion"] = companion
         if self._preserve_heat_at_shutdown():
-            payload["restart_heat_at"] = now.timestamp()
+            payload["restart_heat_at"] = (self._restart_shutdown_at or now).timestamp()
         return payload
 
     # ------------------------------------------------------------------

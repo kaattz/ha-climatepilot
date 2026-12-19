@@ -27,7 +27,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from homeassistant.const import EVENT_CALL_SERVICE, EVENT_HOMEASSISTANT_STOP, RESTART_EXIT_CODE
+from homeassistant.const import (
+    EVENT_CALL_SERVICE,
+    EVENT_HOMEASSISTANT_CLOSE,
+    EVENT_HOMEASSISTANT_FINAL_WRITE,
+    EVENT_HOMEASSISTANT_STOP,
+    RESTART_EXIT_CODE,
+)
 from homeassistant.core import CoreState, HomeAssistant, SupportsResponse
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
@@ -101,7 +107,8 @@ async def hass(tmp_path):
     try:
         yield instance
     finally:
-        await instance.async_stop()
+        if instance.state is not CoreState.stopped:
+            await instance.async_stop()
 
 
 def set_state(hass, entity_id, state, attributes=None):
@@ -1140,8 +1147,7 @@ async def _ignite(c):
 RESTART_AT = T0 + timedelta(minutes=6)
 
 
-async def _stop_with_knx_teardown(hass, case="supervisor"):
-    """Play the HA service, STOP event, then KNX going away before the boiler."""
+async def _heating_before_shutdown(hass):
     co, attrs = _rinnai(hass, 41)
     await _ignite(co)
     set_state(hass, BOILER, "heat", attrs)
@@ -1153,6 +1159,14 @@ async def _stop_with_knx_teardown(hass, case="supervisor"):
     co.store.async_save = AsyncMock()
     with patch.object(co, "_start_advisor"):
         co.async_setup_listeners()
+    return co
+
+
+async def _stop_with_knx_teardown(hass, case="supervisor"):
+    """Play the HA service, STOP event, then KNX going away before the boiler."""
+    if case != "cold":
+        hass.set_state(CoreState.running)
+    co = await _heating_before_shutdown(hass)
     try:
         if case != "core":
             hass.bus.async_fire(
@@ -1175,7 +1189,9 @@ async def _stop_with_knx_teardown(hass, case="supervisor"):
             if case == "queued":
                 set_state(hass, LIVING, "unavailable")
                 await asyncio.sleep(0)
-            if case != "running":
+            if case == "cold":
+                hass.exit_code = RESTART_EXIT_CODE
+            elif case != "running":
                 hass.exit_code = RESTART_EXIT_CODE if case in {"core", "safe_mode"} else 0
                 hass.set_state(CoreState.stopping)
                 hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
@@ -1198,9 +1214,100 @@ async def _stop_with_knx_teardown(hass, case="supervisor"):
         hass.exit_code = 0
 
 
-@pytest.mark.parametrize("case", ["running", "queued", "paused", "stop", "safe_mode", "expired"])
+@pytest.mark.parametrize(
+    "case", ["cold", "running", "queued", "paused", "stop", "safe_mode", "expired"]
+)
 async def test_restart_intent_alone_does_not_bypass_protection(hass, case):
     await _stop_with_knx_teardown(hass, case)
+
+
+@pytest.mark.parametrize("supervisor", [False, True])
+async def test_restart_keeps_heat_through_real_ha_close(hass, supervisor):
+    """A refresh after final writes must not undo STOP's healthy handoff."""
+    hass.set_state(CoreState.running)
+    co = await _heating_before_shutdown(hass)
+    phases = []
+
+    async def teardown(_event):
+        set_state(hass, LIVING, "unavailable")
+
+    async def final_write(_event):
+        phases.append(hass.state)
+        pin_clock(co, RESTART_AT + timedelta(seconds=22))
+        await co._async_update_data()
+
+    async def close(_event):
+        phases.append(hass.state)
+        pin_clock(co, RESTART_AT + timedelta(seconds=23))
+        set_state(hass, MASTER, "unavailable")
+        await asyncio.sleep(0)
+        await co._async_update_data()
+        await co._async_save_state()
+        phases.append("saved")
+
+    hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, teardown)
+    hass.bus.async_listen_once(EVENT_HOMEASSISTANT_FINAL_WRITE, final_write)
+    hass.bus.async_listen_once(EVENT_HOMEASSISTANT_CLOSE, close)
+    try:
+        if supervisor:
+            hass.bus.async_fire(
+                EVENT_CALL_SERVICE, {"domain": "homeassistant", "service": "restart"}
+            )
+            await hass.async_block_till_done()
+        await hass.async_stop(0 if supervisor else RESTART_EXIT_CODE)
+        assert phases == [CoreState.final_write, CoreState.not_running, "saved"]
+        assert not _boiler_calls(hass)
+        assert co.state_machine.heat_requested and co.state_machine.last_off_at is None
+        saves = co.store.async_save.await_args_list
+        assert len(saves) >= 2
+        for save in saves:
+            assert save.args[0]["restart_heat_at"] == RESTART_AT.timestamp()
+            assert save.args[0]["heat_source"]["heat_requested"]
+    finally:
+        co.async_shutdown_listeners()
+
+
+@pytest.mark.parametrize("reason", ["healthy", "pause", "revoke_failure", "stop", "safe_mode"])
+async def test_restart_queued_refresh_rechecks_safety_at_close(hass, reason):
+    co = await _heating_before_shutdown(hass)
+    try:
+        hass.exit_code = RESTART_EXIT_CODE
+        hass.set_state(CoreState.stopping)
+        hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
+        await hass.async_block_till_done()
+        assert co.store.async_save.await_args.args[0]["restart_heat_at"] == RESTART_AT.timestamp()
+        hass.set_state(CoreState.final_write)
+        async with co.cycle_lock:
+            refresh = hass.async_create_task(co._async_update_data())
+            await asyncio.sleep(0)
+            assert not refresh.done()
+            if reason == "pause":
+                co.control_mode = "paused"
+            elif reason == "revoke_failure":
+                co._revoke_failures = 1
+            elif reason in {"stop", "safe_mode"}:
+                hass.bus.async_fire(
+                    EVENT_CALL_SERVICE,
+                    {
+                        "domain": "homeassistant",
+                        "service": "stop" if reason == "stop" else "restart",
+                        "service_data": {"safe_mode": reason == "safe_mode"},
+                    },
+                )
+            hass.set_state(CoreState.not_running)
+            set_state(hass, LIVING, "unavailable")
+            await asyncio.sleep(0)
+        await refresh
+        await hass.async_block_till_done()
+        if reason == "healthy":
+            assert not _boiler_calls(hass)
+            assert co._state_payload()["restart_heat_at"] == RESTART_AT.timestamp()
+            return
+        assert _boiler_calls(hass) == [("set_hvac_mode", "off")]
+        assert "restart_heat_at" not in co._state_payload()
+    finally:
+        co.async_shutdown_listeners()
+        hass.exit_code = 0
 
 
 async def _resume_heat(hass, saved, *, knx_first=False, read_only=False, **options):

@@ -10,7 +10,7 @@ by [HomeAxis](https://github.com/kaattz)
 
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://github.com/hacs/integration)
 [![HA Version](https://img.shields.io/badge/Home%20Assistant-2025.1%2B-18BCF2.svg)](https://www.home-assistant.io/)
-[![Version](https://img.shields.io/badge/version-0.8.5-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.8.6-blue.svg)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 > **v0.5.0 — 已在一台实机上以「观察模式」运行，但观察期未满、未经完整采暖季验证。**
@@ -349,7 +349,7 @@ cp -r /tmp/climatepilot/custom_components/climatepilot /config/custom_components
 
 | 场景 | 行为 |
 |---|---|
-| HA 重启 | 加载持久化状态，进入恢复宽限期，读取真实 KNX 值，不立即覆盖 |
+| HA 正常重启 | 退出时保留 ClimatePilot 已发出且回读正常的采暖请求。启动后等待 KNX 真实回读，最长 120 秒，到期仍失联时按原保护撤销请求。普通停机和安全模式不适用 |
 | KNX 温控器首次设定缺失 | 对能识别设定状态地址、正在采暖的 KNX YAML 温控器，HA 启动完成后约 15、45、90 秒各尝试读取一次。恢复后停止，超时仍缺值时保留待确认。保存设置不会重启补读，缺值期间仍暂停该房间的自动设温 |
 | KNX 实体暂时 unavailable | 冻结该房间写入并标记不确定；**不把未知当成 0 个需求** |
 | 室外传感器失联 | 维持最近确认的安全水温目标，仅告警 |
